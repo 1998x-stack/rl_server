@@ -3,6 +3,7 @@
 """
 import time
 import queue
+import os
 from typing import Dict
 
 import torch.nn as nn
@@ -54,11 +55,12 @@ class TrainerWorker:
         heartbeat_key = f'trainer_heartbeat_{self.trainer_id}'
         self.model_dict[heartbeat_key] = time.time()
         calculate = create_calculate(self.env_name, self.share_model)
+        error_delay = 0.1
         while True:
             if self.model_dict['is_exit']:
                 break
             try:
-                samples_info = self.sample_queue.get()
+                samples_info = self.sample_queue.get(timeout=1)
                 grads_list, train_version = calculate.generate_grads(samples_info['exps'], self.model_dict)
 
                 for grads in grads_list:
@@ -66,10 +68,9 @@ class TrainerWorker:
                     grads_info['grads'] = grads
                     grads_info['grads_version'] = train_version
                     grads_info['sample_version'] = samples_info['sample_version']
-                    self.grads_queue.put(grads_info)
+                    self.grads_queue.put(grads_info, timeout=1)
                 self.model_dict[heartbeat_key] = time.time()
-
-                time.sleep(0)
+                error_delay = 0.1
 
             except queue.Full:
                 time.sleep(1)
@@ -78,8 +79,10 @@ class TrainerWorker:
                 continue
             except Exception:
                 self.log.log_exception()
+                time.sleep(error_delay)
+                error_delay = min(error_delay * 2, 5.0)
                 continue
-        self.log.log_info(f'exit trainer processid {self.process.pid} trainerid {self.trainer_id}')
+        self.log.log_info(f'exit trainer processid {os.getpid()} trainerid {self.trainer_id}')
 
     def run(self):
         """启动子进程并记录 PID。"""
@@ -91,7 +94,9 @@ class TrainerWorker:
         """终止子进程并 ``join``。"""
         try:
             if self.process is not None:
-                self.process.terminate()
-                self.process.join()
+                self.process.join(timeout=5)
+                if self.process.is_alive():
+                    self.process.terminate()
+                    self.process.join(timeout=5)
         except Exception:
             self.log.log_exception()

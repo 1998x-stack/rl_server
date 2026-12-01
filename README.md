@@ -1,7 +1,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/python-3.10+-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-2.6+-ee4c2c?style=for-the-badge&logo=pytorch&logoColor=white" alt="PyTorch">
-  <img src="https://img.shields.io/badge/tests-174%20passed-success?style=for-the-badge&logo=pytest&logoColor=white" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-202%20passed-success?style=for-the-badge&logo=pytest&logoColor=white" alt="Tests">
   <img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License">
   <img src="https://img.shields.io/badge/Redis-5+-DC382D?style=for-the-badge&logo=redis&logoColor=white" alt="Redis">
 </p>
@@ -138,13 +138,20 @@ Every algorithm is **three classes** implementing a shared contract:
 ### Adding a custom algorithm
 
 ```python
-# 1. Implement 3 classes in rl_server/algorithms/my_algo/
-# 2. Add one elif branch in rl_server/algorithms/__init__.py
-# 3. Train it:
-python -m rl_server.entrypoints.train --env-name MyAlgo
+# my_package/plugin.py
+from rl_server.contracts import AlgorithmSpec
+
+plugin = AlgorithmSpec(
+    name="MyAlgo",
+    create_net=lambda ctx: MyNet(),
+    create_agent=lambda ctx, net, check: MyAgent(net, check),
+    create_learner=lambda ctx, net: MyLearner(net),
+)
 ```
 
-See the full walkthrough in [TUTORIAL.md §7](TUTORIAL.md#7-adding-a-new-algorithm).
+Expose it from the external package's `pyproject.toml` under
+`[project.entry-points."rl_server.algorithms"]`, then verify discovery with
+`rl-server-plugins validate`. Core registry changes are not required.
 
 ---
 
@@ -169,8 +176,11 @@ python -m rl_server.entrypoints.grads --env-name MujocoNormal
 # Machines 2..N: Samplers (scale horizontally)
 python -m rl_server.entrypoints.sample --env-name MujocoNormal
 
-# Optional: Evaluation
-python -m rl_server.entrypoints.check --env-name MujocoNormal
+# Trainer nodes: experiences -> gradients
+python -m rl_server.entrypoints.trainer --env-name MujocoNormal
+
+# Optional live evaluation
+python -m rl_server.entrypoints.check --env-name MujocoNormal --online
 ```
 
 - Redis-backed queues replace `mp.Queue`
@@ -201,7 +211,9 @@ agent  = create_agent('DQNGymClassic', net)
 calc   = create_calculate('DQNGymClassic', net)
 ```
 
-The registry (`_REGISTRY`) maps `env_name → (NetClass, AgentClass, CalculateClass)`. All 6 built-in algorithms are registered in `rl_server/algorithms/__init__.py:_lazy_load()`.
+Built-ins are declarative lazy providers in `rl_server/algorithms/builtin.py`.
+`AlgorithmFactory` resolves immutable specs from an isolated `AlgorithmRegistry`;
+installed entry-point plugins are loaded by each application entrypoint.
 
 ---
 

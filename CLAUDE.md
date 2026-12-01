@@ -61,13 +61,13 @@ Main process aggregates grads, calls net.update_state(), increments TRAIN_VERSIO
 
 ### Algorithm registry (lazy loading)
 
-`rl_server/algorithms/__init__.py` holds a `_REGISTRY` dict and three factory functions (`create_net`, `create_agent`, `create_calculate`). On first use of an `env_name`, `_lazy_load()` imports the specific algorithm subpackage and calls `register()`. This avoids importing all algorithms at startup.
+`rl_server/factories/algorithm.py` provides instance-based `AlgorithmRegistry` and `AlgorithmFactory` types. Built-ins are declarative lazy providers in `rl_server/algorithms/builtin.py`; compatibility functions (`create_net`, `create_agent`, `create_calculate`) delegate to the default factory.
 
-To add a new algorithm: add an `elif` branch in `_lazy_load()`, then implement Net/Agent/Calculate classes in a new `rl_server/algorithms/<name>/` package.
+New algorithms should be external `AlgorithmSpec` plugins exposed through the `rl_server.algorithms` Python entry-point group. Application entrypoints discover them automatically; use `rl-server-plugins validate` for diagnostics.
 
 ### Config system
 
-`rl_server/config/loader.py` loads YAML, deep-merges an optional override file, then interpolates `${VAR:default}` patterns from environment variables. There is a `schema.py` for validation but it is not yet wired into the entry points.
+`rl_server/config/loader.py` loads YAML, deep-merges an optional override file, then interpolates `${VAR:default}` patterns from environment variables. Entrypoints apply mode-specific validation from `schema.py` before constructing services.
 
 ### Checkpoint format
 

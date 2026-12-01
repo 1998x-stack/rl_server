@@ -2,7 +2,13 @@
 import torch
 import numpy as np
 
-from rl_server.algorithms.ppo.mujoco_normal import MujocoNormalNet, TRAIN_ENVS, current_env_name
+from rl_server.algorithms.ppo.mujoco_normal import (
+    MujocoNormalCalculate,
+    MujocoNormalNet,
+    TRAIN_CONFIG,
+    TRAIN_ENVS,
+    current_env_name,
+)
 
 
 # Get dimensions from current config
@@ -88,3 +94,48 @@ class TestMujocoNormalNet:
         states = torch.randn(5, OBS_DIM)
         values, _, _ = net.get_calculate_data(states, torch.randn(5, ACT_DIM))
         assert values.shape == (5, 1)
+
+
+class TestPPOObjective:
+    def test_default_uses_joint_action_probability_ratio(self):
+        assert TRAIN_CONFIG['PPO_LOSS_TYPE'] == 'prod'
+
+    def test_clipped_surrogate_handles_both_advantage_signs(self):
+        learner = MujocoNormalCalculate(MujocoNormalNet())
+        ratio = torch.tensor([[1.5], [0.5]])
+        advantage = torch.tensor([[1.0], [-1.0]])
+
+        objective = learner.get_pg_loss(ratio, advantage)
+
+        assert torch.allclose(objective, torch.tensor([[1.2], [-0.8]]))
+
+    def test_beta_learner_produces_complete_gradient_payload(self):
+        from rl_server.algorithms.ppo.mujoco_beta import (
+            MujocoBetaCalculate,
+            MujocoBetaNet,
+            TRAIN_ENVS as BETA_ENVS,
+            current_env_name as beta_env_name,
+        )
+
+        obs_dim = BETA_ENVS[beta_env_name].OBS_DIM
+        act_dim = BETA_ENVS[beta_env_name].ACT_DIM
+        net = MujocoBetaNet()
+        learner = MujocoBetaCalculate(net)
+        samples = []
+        for index in range(32):
+            samples.append([
+                np.random.randn(obs_dim).astype(np.float32),
+                np.random.uniform(0.05, 0.95, act_dim).astype(np.float32),
+                float(np.random.randn()),
+                index == 31,
+                np.random.randn(act_dim).astype(np.float32),
+                0,
+            ])
+
+        grads_list, version = learner.generate_grads(
+            samples, {'TRAIN_VERSION': 0}
+        )
+
+        assert version == 0
+        assert len(grads_list[0]) == len(list(net.parameters()))
+        assert all(gradient is not None for gradient in grads_list[0])

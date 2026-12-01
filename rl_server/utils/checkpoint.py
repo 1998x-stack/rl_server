@@ -8,6 +8,24 @@ import torch
 from typing import Optional
 
 
+def _optimizer_for(model: torch.nn.Module):
+    """Return the model-owned optimizer when the algorithm exposes one."""
+    return getattr(model, '_optimizer', None)
+
+
+def _validate_prefix(prefix: str) -> str:
+    """Reject path traversal and glob metacharacters in checkpoint names."""
+    normalized = str(prefix)
+    if (
+        not normalized
+        or normalized in {'.', '..'}
+        or os.path.basename(normalized) != normalized
+        or any(character in normalized for character in '*?[]')
+    ):
+        raise ValueError('Checkpoint prefix must be a plain file-name component')
+    return normalized
+
+
 def get_model_state_path(prefix: str, version: Optional[str] = None, base_dir: str = 'models') -> Optional[str]:
     """在指定目录下按前缀（及可选版本）查找最新的 ``.td`` 检查点文件。
 
@@ -19,11 +37,22 @@ def get_model_state_path(prefix: str, version: Optional[str] = None, base_dir: s
     Returns:
         最近修改时间最新的匹配文件路径；若无匹配则返回 ``None``。
     """
+    prefix = _validate_prefix(prefix)
+    normalized_version = str(int(version)) if version is not None else None
     model_dir = os.path.normpath(os.path.join(base_dir, prefix))
-    pattern = f"{prefix}_{version}_*.td" if version else f"{prefix}_*.td"
+    pattern = (
+        f"{prefix}_{normalized_version}_*.td"
+        if normalized_version is not None
+        else f"{prefix}_*.td"
+    )
     candidates = glob.glob(os.path.join(model_dir, pattern))
-    if version:
-        candidates = [f for f in candidates if os.path.basename(f).startswith(f"{prefix}_{version}_")]
+    if normalized_version is not None:
+        candidates = [
+            file_path for file_path in candidates
+            if os.path.basename(file_path).startswith(
+                f"{prefix}_{normalized_version}_"
+            )
+        ]
     if not candidates:
         return None
     return max(candidates, key=os.path.getmtime, default=None)
@@ -52,12 +81,19 @@ def load_model(
     if not file_path or not os.path.exists(file_path):
         return None
     try:
-        checkpoint = torch.load(file_path, map_location=map_location)
+        checkpoint = torch.load(
+            file_path,
+            map_location=map_location,
+            weights_only=True,
+        )
         if 'state_dict' not in checkpoint or 'version' not in checkpoint:
             raise ValueError("Invalid checkpoint format")
         model.load_state_dict(checkpoint['state_dict'])
-        return checkpoint['version']
-    except (IOError, RuntimeError, ValueError, pickle.UnpicklingError) as e:
+        optimizer = _optimizer_for(model)
+        if optimizer is not None and checkpoint.get('optimizer_state_dict') is not None:
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        return int(checkpoint['version'])
+    except (IOError, RuntimeError, TypeError, ValueError, pickle.UnpicklingError) as e:
         print(f"Load model failed: {str(e)}")
         return None
 
@@ -81,20 +117,27 @@ def save_model(
     Returns:
         成功时为最终 ``.td`` 路径；失败时为 ``None``。
     """
+    prefix = _validate_prefix(prefix)
+    normalized_version = str(int(version))
     save_dir = os.path.normpath(os.path.join(base_dir, prefix))
     os.makedirs(save_dir, exist_ok=True)
-    timestamp = time.strftime("%Y%m%d%H%M%S")
-    filename = f"{prefix}_{version}_{timestamp}.td"
+    timestamp = f"{time.strftime('%Y%m%d%H%M%S')}_{time.time_ns() % 1_000_000_000:09d}"
+    filename = f"{prefix}_{normalized_version}_{timestamp}.td"
     save_path = os.path.join(save_dir, filename)
     tmp_path = save_path + '.tmp'
     checkpoint = {
         'state_dict': model.state_dict(),
-        'version': version,
+        'optimizer_state_dict': (
+            _optimizer_for(model).state_dict()
+            if _optimizer_for(model) is not None
+            else None
+        ),
+        'version': int(normalized_version),
         'timestamp': time.time(),
     }
     try:
         torch.save(checkpoint, tmp_path)
-        os.rename(tmp_path, save_path)
+        os.replace(tmp_path, save_path)
         if max_versions > 0:
             existing = sorted(
                 glob.glob(os.path.join(save_dir, f"{prefix}_*.td")),

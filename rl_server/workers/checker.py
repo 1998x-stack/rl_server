@@ -2,13 +2,14 @@
 """Checker 工作者：周期性加载共享权重并在环境中评估，写入 TensorBoard。
 """
 import time
+import os
 import torch.nn as nn
 import torch.multiprocessing as mp
 from tensorboardX import SummaryWriter
 
 from rl_server.utils.logging import Log
 from rl_server.utils.process import setup_seed
-from rl_server.algorithms import create_net, create_agent
+from rl_server.algorithms import create_net, create_agent, set_device
 
 
 class CheckerWorker:
@@ -34,6 +35,7 @@ class CheckerWorker:
     def process_function(self):
         """子进程：复制权重、评估、写 TB，直到退出。"""
         setup_seed()
+        set_device(self.env_name, next(self.share_model.parameters()).device)
         check_net = create_net(self.env_name)
         check_agent = create_agent(self.env_name, check_net, is_checker=True)
         writer = SummaryWriter(comment=self.comment)
@@ -54,8 +56,12 @@ class CheckerWorker:
                 self.log.log_exception()
                 continue
         writer.close()
+        try:
+            check_agent.close()
+        except Exception:
+            self.log.log_exception()
 
-        self.log.log_info(f'exit checker processid {self.process.pid}')
+        self.log.log_info(f'exit checker processid {os.getpid()}')
 
     def run(self, comment: str = None):
         """启动检查子进程。
@@ -73,7 +79,9 @@ class CheckerWorker:
         """终止检查子进程。"""
         try:
             if self.process is not None:
-                self.process.terminate()
-                self.process.join()
+                self.process.join(timeout=5)
+                if self.process.is_alive():
+                    self.process.terminate()
+                    self.process.join(timeout=5)
         except Exception:
             self.log.log_exception()

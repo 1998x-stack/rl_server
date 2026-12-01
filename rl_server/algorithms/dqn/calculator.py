@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from rl_server.core.base import AlgoBaseCalculate
 from rl_server.core.buffers import Experience, ExperienceBuffer
+from rl_server.core.messages import Transition
 from rl_server.algorithms.dqn.network import (
     DQNGymClassicNet, TRAIN_CONFIG, MODEL_CONFIG, MAX_BUFFER_SIZE
 )
@@ -20,8 +21,9 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
         self.train_config = TRAIN_CONFIG
         self.model_config = MODEL_CONFIG
         self.share_model = SHARE_MODEL
-        self.calculate_net = DQNGymClassicNet()
-        self.target_net = DQNGymClassicNet()
+        self.device = next(SHARE_MODEL.parameters()).device
+        self.calculate_net = DQNGymClassicNet().to(self.device)
+        self.target_net = DQNGymClassicNet().to(self.device)
         self.exps_buffer = ExperienceBuffer(capacity=MAX_BUFFER_SIZE)
 
         self.gamma = self.train_config.GAMMA
@@ -32,14 +34,17 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
 
     def generate_grads(self, samples, model_dict):
         """将样本写入经验池，采样若干 minibatch 重复反传，返回 ``[grads]`` 与当前训练版本。"""
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[4] for s in samples])
+        if not all(isinstance(sample, Transition) for sample in samples):
+            raise TypeError("DQN samples must be rl_server.core.messages.Transition instances")
 
-        for state, action, reward, done, next_state in zip(s_states[:-1], s_actions[:-1], s_rewards[:-1], s_dones[:-1], s_states[1:]):
-            exp = Experience(state, action, reward, done, next_state)
-            self.exps_buffer.append(exp)
+        for sample in samples:
+            self.exps_buffer.append(Experience(
+                sample.state,
+                sample.action,
+                sample.reward,
+                sample.bootstrap_terminal,
+                sample.next_state,
+            ))
 
         if len(self.exps_buffer) < self.batch_size:
             raise ValueError("exps is not Enough")
@@ -53,10 +58,11 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
         for _ in range(self.num_repeat):
             s_states, s_actions, s_rewards, s_dones, s_next_states = self.exps_buffer.sample(self.batch_size)
 
-            states_v = torch.Tensor(s_states)
-            actions_v = torch.tensor(s_actions)
-            rewards_v = torch.Tensor(s_rewards)
-            next_states_v = torch.Tensor(s_next_states)
+            states_v = torch.as_tensor(s_states, dtype=torch.float32, device=self.device)
+            actions_v = torch.as_tensor(s_actions, device=self.device)
+            rewards_v = torch.as_tensor(s_rewards, dtype=torch.float32, device=self.device)
+            next_states_v = torch.as_tensor(s_next_states, dtype=torch.float32, device=self.device)
+            dones_v = torch.as_tensor(s_dones, dtype=torch.bool, device=self.device)
 
             q_values: torch.Tensor = self.calculate_net.get_q_values(states_v)
             q_values = q_values.gather(1, actions_v.unsqueeze(-1)).squeeze(-1)
@@ -66,7 +72,7 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
                 expected_actions = torch.max(next_q_values, 1)[1]
                 target_next_q_values: torch.Tensor = self.target_net.get_q_values(next_states_v)
                 target_next_q_values = target_next_q_values.gather(1, expected_actions.unsqueeze(1)).squeeze(1)
-                target_next_q_values[s_dones] = 0.0
+                target_next_q_values[dones_v] = 0.0
                 expected_q_values = rewards_v + self.gamma * target_next_q_values
 
             loss = F.mse_loss(q_values, expected_q_values) / self.num_repeat

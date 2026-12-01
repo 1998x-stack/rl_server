@@ -26,6 +26,16 @@ def fake_redis_cache():
 
 
 class TestRedisCache:
+    def test_namespace_isolates_runs(self, fake_redis_cache):
+        fake_redis_cache.namespace = 'rl_server:run-a'
+        fake_redis_cache.conn.set('rl_server:run-b:exit', 1)
+
+        fake_redis_cache.set_exit_flag(True)
+        fake_redis_cache.clear_data()
+
+        assert fake_redis_cache.conn.get('rl_server:run-a:exit') is None
+        assert fake_redis_cache.conn.get('rl_server:run-b:exit') == b'1'
+
     def test_set_and_get_exit_flag(self, fake_redis_cache):
         cache = fake_redis_cache
         cache.set_exit_flag(True)
@@ -61,6 +71,17 @@ class TestRedisCache:
         assert result is True
         assert torch.allclose(original_weight, fresh_model.weight.data)
 
+    def test_get_train_version_model_returns_atomic_snapshot(self, fake_redis_cache):
+        model = torch.nn.Linear(4, 2)
+        expected = model.weight.detach().clone()
+        fake_redis_cache.set_train_version_model(0, model)
+        restored = torch.nn.Linear(4, 2)
+
+        version = fake_redis_cache.get_train_version_model(restored)
+
+        assert version == 0
+        assert torch.allclose(restored.weight, expected)
+
     def test_get_train_model_when_not_set(self, fake_redis_cache):
         cache = fake_redis_cache
         model = torch.nn.Linear(4, 2)
@@ -88,7 +109,7 @@ class TestRedisCache:
         cache = fake_redis_cache
         cache.conn.set('test_key', 'test_value')
         cache.clear_data()
-        assert cache.conn.get('test_key') is None
+        assert cache.conn.get('test_key') == b'test_value'
 
     def test_health_check(self, fake_redis_cache):
         cache = fake_redis_cache

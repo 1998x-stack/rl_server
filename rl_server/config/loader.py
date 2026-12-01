@@ -92,7 +92,10 @@ def load_config(base_path: str, override_path: Optional[str] = None) -> Dict:
     with open(base_path, 'r') as f:
         config = yaml.safe_load(f) or {}
 
-    if override_path and os.path.exists(override_path):
+    if override_path and not os.path.exists(override_path):
+        raise FileNotFoundError(f"Override config file not found: {override_path}")
+
+    if override_path:
         with open(override_path, 'r') as f:
             override = yaml.safe_load(f) or {}
         config = _deep_merge(config, override)

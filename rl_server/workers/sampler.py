@@ -3,6 +3,7 @@
 """
 import time
 import queue
+import os
 import torch.nn as nn
 import torch.multiprocessing as mp
 
@@ -38,6 +39,7 @@ class SamplerWorker:
         setup_seed()
         self._last_sync_version = -1
         sample_agent = create_agent(self.env_name, self.share_model)
+        error_delay = 0.1
 
         while True:
             if self.model_dict['is_exit']:
@@ -55,25 +57,27 @@ class SamplerWorker:
                         exps_info = dict()
                         exps_info['sample_version'] = self.model_dict['TRAIN_VERSION']
                         exps_info['exps'] = exps
-                        self.sample_queue.put(exps_info)
+                        self.sample_queue.put(exps_info, timeout=1)
                 else:
                     self.log.log_info("sample_agent.sample_multi_envs return None")
 
-                time.sleep(0)
+                error_delay = 0.1
 
             except queue.Full:
-                time.sleep(5)
+                time.sleep(0.2)
                 continue
             except Exception:
                 self.log.log_exception()
+                time.sleep(error_delay)
+                error_delay = min(error_delay * 2, 5.0)
                 continue
 
         try:
-            del sample_agent
+            sample_agent.close()
         except Exception:
             self.log.log_exception()
 
-        self.log.log_info(f'exit sampler processid {self.process.pid} samplerid {self.sampler_id}')
+        self.log.log_info(f'exit sampler processid {os.getpid()} samplerid {self.sampler_id}')
 
     def run(self):
         """启动采样子进程。"""
@@ -85,7 +89,9 @@ class SamplerWorker:
         """终止采样子进程。"""
         try:
             if self.process is not None:
-                self.process.terminate()
-                self.process.join()
+                self.process.join(timeout=5)
+                if self.process.is_alive():
+                    self.process.terminate()
+                    self.process.join(timeout=5)
         except Exception:
             self.log.log_exception()

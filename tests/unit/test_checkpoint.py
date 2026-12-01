@@ -28,7 +28,7 @@ class TestCheckpoint:
 
         net2 = SimpleNet()
         version = load_model(net2, 'test', '1', base_dir=str(tmp_path))
-        assert version == '1'
+        assert version == 1
         for key in orig_state:
             assert torch.allclose(net2.state_dict()[key], orig_state[key])
 
@@ -67,7 +67,14 @@ class TestCheckpoint:
 
         net_loaded = SimpleNet()
         version = load_model(net_loaded, 'test', '1', base_dir=str(tmp_path))
-        assert version == '1'
+        assert version == 1
+
+    def test_rejects_checkpoint_path_traversal(self, tmp_path):
+        net = SimpleNet()
+
+        import pytest
+        with pytest.raises(ValueError, match='plain file-name'):
+            save_model(net, '../outside', '1', base_dir=str(tmp_path))
 
     def test_get_model_state_path_returns_latest(self, tmp_path):
         net = SimpleNet()
@@ -87,3 +94,18 @@ class TestCheckpoint:
         net = SimpleNet()
         result = load_model(net, 'test', '1', base_dir=str(tmp_path))
         assert result is None
+
+    def test_algorithm_optimizer_state_roundtrip(self, tmp_path):
+        from rl_server.algorithms.dqn.network import DQNGymClassicNet
+
+        net = DQNGymClassicNet()
+        grads = [torch.ones_like(param).numpy() for param in net.parameters()]
+        net.update_state(1, grads)
+        save_model(net, 'dqn', '1', base_dir=str(tmp_path))
+
+        restored = DQNGymClassicNet()
+        assert not restored._optimizer.state
+        load_model(restored, 'dqn', '1', base_dir=str(tmp_path))
+
+        steps = [state['step'].item() for state in restored._optimizer.state.values()]
+        assert steps and all(step == 1 for step in steps)

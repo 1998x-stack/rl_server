@@ -91,13 +91,14 @@ class DQNGymClassicNet(AlgoBaseNet):
         # Dueling DQN
         self.value = layer_init(nn.Linear(hide_dim, 1))
         self.advantage = layer_init(nn.Linear(hide_dim, act_dim))
+        self.configure_optimizer(TRAIN_CONFIG.LEARNING_RATE)
 
     def get_q_values(self, states):
         """计算每个动作上的 Q 值（Dueling 分解后还原为 Q(s,a)）。"""
         out = self.network(states)
         advantage = self.advantage(out)
         value = self.value(out)
-        return value + advantage - advantage.mean()
+        return value + advantage - advantage.mean(dim=-1, keepdim=True)
 
     def forward(self, states):
         """贪心动作：返回 Q 最大维度的索引。"""
@@ -106,10 +107,6 @@ class DQNGymClassicNet(AlgoBaseNet):
         return action
 
     def update_state(self, version, grads_buffer):
-        train_optim = torch.optim.Adam(params=self.parameters(), lr=TRAIN_CONFIG.LEARNING_RATE)
-        train_optim.zero_grad()
-        for param, grad in zip(self.parameters(), grads_buffer):
-            param.grad = torch.FloatTensor(grad)
-        train_optim.step()
+        self.apply_gradients(grads_buffer)
 
     

@@ -1,9 +1,20 @@
 # -*- coding: utf-8 -*-
 """Tests for rl_server.algorithms registry and factory functions."""
 import pytest
+import torch
 import torch.nn as nn
 
-from rl_server.algorithms import create_net, create_agent, create_calculate, register, _REGISTRY
+from rl_server.algorithms import (
+    create_net,
+    create_agent,
+    create_calculate,
+    register,
+    set_device,
+    set_context_from_config,
+    register_spec,
+    _REGISTRY,
+)
+from rl_server.contracts.algorithm import AlgorithmSpec
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate
 
 
@@ -72,3 +83,48 @@ class TestAlgorithmRegistry:
         net1 = create_net('DQNGymClassic')
         net2 = create_net('DQNGymClassic')
         assert isinstance(net1, type(net2))
+
+    def test_set_device_moves_network_without_mutating_module_config(self):
+        set_device('MujocoNormal', 'cpu')
+        net = create_net('MujocoNormal')
+
+        assert next(net.parameters()).device.type == 'cpu'
+
+    def test_config_context_is_injected_into_plugin_factory(self):
+        captured = {}
+
+        class ContextNet(AlgoBaseNet):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(1))
+
+            def forward(self, states):
+                return states
+
+            def update_state(self, version, grads_buffer):
+                pass
+
+        def create_context_net(context):
+            captured['context'] = context
+            return ContextNet()
+
+        register_spec(AlgorithmSpec(
+            name='ContextPlugin',
+            create_net=create_context_net,
+            create_agent=lambda context, net, is_checker: AlgoBaseAgent(),
+            create_learner=lambda context, net: AlgoBaseCalculate(),
+        ))
+        try:
+            config = {
+                'training': {'device': 'cpu', 'seed': 17},
+                'environment': {'name': 'custom'},
+                'plugin_option': 42,
+            }
+            set_context_from_config('ContextPlugin', config)
+            create_net('ContextPlugin')
+
+            assert captured['context'].config['plugin_option'] == 42
+            assert captured['context'].environment == {'name': 'custom'}
+            assert captured['context'].seed == 17
+        finally:
+            del _REGISTRY['ContextPlugin']

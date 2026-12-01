@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
 from rl_server.core.buffers import Experience, ExperienceBuffer
+from rl_server.core.messages import Transition
 
 TRAIN_ENVS = {
     'Pong': SimpleNamespace(**{
@@ -96,6 +97,7 @@ class AtariDQNNet(AlgoBaseNet):
 
         self.value = layer_init(nn.Linear(512, 1))
         self.advantage = layer_init(nn.Linear(512, act_dim))
+        self.configure_optimizer(TRAIN_CONFIG['LEARNING_RATE'])
 
     def get_q_values(self, states):
         out = self.network(states)
@@ -108,11 +110,7 @@ class AtariDQNNet(AlgoBaseNet):
         return torch.argmax(q_values, dim=-1)
 
     def update_state(self, version, grads_buffer):
-        train_optim = torch.optim.Adam(params=self.parameters(), lr=TRAIN_CONFIG['LEARNING_RATE'])
-        train_optim.zero_grad()
-        for param, grad in zip(self.parameters(), grads_buffer):
-            param.grad = torch.FloatTensor(grad)
-        train_optim.step()
+        self.apply_gradients(grads_buffer)
 
 
 class AtariDQNAgent(AlgoBaseAgent):
@@ -120,6 +118,7 @@ class AtariDQNAgent(AlgoBaseAgent):
     def __init__(self, sample_net: AtariDQNNet, is_checker):
         super(AtariDQNAgent, self).__init__()
         self.sample_net = sample_net
+        self.device = next(sample_net.parameters()).device
         self.num_steps = MODEL_CONFIG['NUM_STEPS']
         self.num_envs = MODEL_CONFIG['NUM_ENVS'] if not is_checker else 1
         self.act_dim = TRAIN_ENVS[current_env_name].ACT_DIM
@@ -146,12 +145,22 @@ class AtariDQNAgent(AlgoBaseAgent):
         for _ in range(self.num_steps):
             actions = self._get_sample_actions(self.states)
             for i in range(self.num_envs):
-                next_state_n, reward_n, done_n, truncated, _ = self.envs[i].step(actions[i])
-                if done_n or truncated:
-                    next_state_n = self.envs[i].reset()[0]
+                next_state_n, reward_n, terminated, truncated, _ = self.envs[i].step(actions[i])
                 reward_n = np.clip(reward_n, -1.0, 1.0)
-                exps[i].append([self.states[i], actions[i], reward_n, done_n, model_dict['TRAIN_VERSION']])
-                self.states[i] = next_state_n
+                exps[i].append(Transition(
+                    state=self.states[i],
+                    action=actions[i],
+                    reward=reward_n,
+                    terminated=terminated,
+                    truncated=truncated,
+                    next_state=next_state_n,
+                    model_version=model_dict['TRAIN_VERSION'],
+                ))
+                self.states[i] = (
+                    self.envs[i].reset()[0]
+                    if terminated or truncated
+                    else next_state_n
+                )
             self._decay_epsilon()
         return exps
 
@@ -170,7 +179,7 @@ class AtariDQNAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        t_states = torch.FloatTensor(np.array(states))
+        t_states = torch.as_tensor(np.array(states), dtype=torch.float32, device=self.device)
         if np.random.random() > self.epsilon:
             actions = self.sample_net(t_states).cpu().numpy()
         else:
@@ -179,7 +188,8 @@ class AtariDQNAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_single_action(self, state):
-        return self.sample_net(torch.FloatTensor(np.array([state]))).cpu().numpy()[0]
+        state_v = torch.as_tensor(np.array([state]), dtype=torch.float32, device=self.device)
+        return self.sample_net(state_v).cpu().numpy()[0]
 
 
 class AtariDQNCalculate(AlgoBaseCalculate):
@@ -187,8 +197,9 @@ class AtariDQNCalculate(AlgoBaseCalculate):
     def __init__(self, SHARE_MODEL: AtariDQNNet):
         super(AtariDQNCalculate, self).__init__()
         self.share_model = SHARE_MODEL
-        self.calculate_net = AtariDQNNet()
-        self.target_net = AtariDQNNet()
+        self.device = next(SHARE_MODEL.parameters()).device
+        self.calculate_net = AtariDQNNet().to(self.device)
+        self.target_net = AtariDQNNet().to(self.device)
         self.exps_buffer = ExperienceBuffer(capacity=MAX_BUFFER_SIZE)
 
         self.gamma = TRAIN_CONFIG['GAMMA']
@@ -198,15 +209,17 @@ class AtariDQNCalculate(AlgoBaseCalculate):
         self.update_version = 0
 
     def generate_grads(self, samples, model_dict):
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[4] for s in samples])
+        if not all(isinstance(sample, Transition) for sample in samples):
+            raise TypeError("DQN samples must be rl_server.core.messages.Transition instances")
 
-        for state, action, reward, done, next_state in zip(
-            s_states[:-1], s_actions[:-1], s_rewards[:-1], s_dones[:-1], s_states[1:]
-        ):
-            self.exps_buffer.append(Experience(state, action, reward, done, next_state))
+        for sample in samples:
+            self.exps_buffer.append(Experience(
+                sample.state,
+                sample.action,
+                sample.reward,
+                sample.bootstrap_terminal,
+                sample.next_state,
+            ))
 
         if len(self.exps_buffer) < self.batch_size:
             raise ValueError("exps is not Enough")
@@ -220,11 +233,11 @@ class AtariDQNCalculate(AlgoBaseCalculate):
         for _ in range(self.num_repeat):
             b_states, b_actions, b_rewards, b_dones, b_next_states = self.exps_buffer.sample(self.batch_size)
 
-            states_v = torch.FloatTensor(b_states)
-            actions_v = torch.tensor(b_actions)
-            rewards_v = torch.FloatTensor(b_rewards)
-            next_states_v = torch.FloatTensor(b_next_states)
-            dones_v = torch.tensor(b_dones)
+            states_v = torch.as_tensor(b_states, dtype=torch.float32, device=self.device)
+            actions_v = torch.as_tensor(b_actions, device=self.device)
+            rewards_v = torch.as_tensor(b_rewards, dtype=torch.float32, device=self.device)
+            next_states_v = torch.as_tensor(b_next_states, dtype=torch.float32, device=self.device)
+            dones_v = torch.as_tensor(b_dones, dtype=torch.bool, device=self.device)
 
             q_values = self.calculate_net.get_q_values(states_v)
             q_values = q_values.gather(1, actions_v.unsqueeze(-1)).squeeze(-1)

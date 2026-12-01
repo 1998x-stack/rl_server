@@ -5,6 +5,8 @@ import tempfile
 import yaml
 
 from rl_server.config.loader import load_config, interpolate_env_vars
+from rl_server.config.paths import default_config_path
+from rl_server.config.schema import validate_config
 
 
 class TestInterpolateEnvVars:
@@ -60,6 +62,12 @@ class TestLoadConfig:
         with pytest.raises(FileNotFoundError):
             load_config('/nonexistent/path.yaml')
 
+    def test_missing_override_file_raises(self, tmp_path):
+        base = tmp_path / 'base.yaml'
+        base.write_text('training:\n  env_name: DQN\n')
+        with pytest.raises(FileNotFoundError, match='Override config'):
+            load_config(str(base), str(tmp_path / 'missing.yaml'))
+
     def test_merge_configs(self):
         base = {'redis': {'host': 'localhost', 'port': 6379}, 'training': {'lr': 0.001}}
         override = {'redis': {'host': 'prod-host'}}
@@ -75,3 +83,61 @@ class TestLoadConfig:
         assert config['training']['lr'] == 0.001
         os.unlink(bf.name)
         os.unlink(of.name)
+
+
+def test_default_config_path_is_loadable_for_every_entrypoint_mode():
+    config = load_config(default_config_path())
+
+    for mode in ('local', 'sampler', 'trainer', 'grads', 'check', 'online_check'):
+        validate_config(config, mode=mode)
+
+
+def test_mode_validation_requires_only_relevant_services():
+    local_config = {
+        'training': {
+            'env_name': 'DQNGymClassic',
+            'num_samplers': 1,
+            'num_trainers': 1,
+        },
+        'queues': {'len_grads_queue': 1, 'len_sample_queue': 1},
+    }
+
+    validate_config(local_config, mode='local')
+    with pytest.raises(ValueError, match='redis.model'):
+        validate_config(local_config, mode='sampler')
+
+
+@pytest.mark.parametrize(
+    ('path', 'value', 'message'),
+    [
+        ('training.num_samplers', 0, 'positive integer'),
+        ('queues.len_sample_queue', -1, 'positive integer'),
+        ('training.max_gradient_staleness', -1, 'non-negative integer'),
+    ],
+)
+def test_config_validation_rejects_invalid_ranges(path, value, message):
+    config = load_config(default_config_path())
+    section, key = path.split('.')
+    config[section][key] = value
+
+    with pytest.raises(ValueError, match=message):
+        validate_config(config, mode='local')
+
+
+def test_config_validation_rejects_invalid_redis_port():
+    config = load_config(default_config_path())
+    config['redis']['model']['port'] = 70000
+
+    with pytest.raises(ValueError, match='between 1 and 65535'):
+        validate_config(config, mode='sampler')
+
+
+def test_local_mode_rejects_unsafe_cuda_process_sharing():
+    config = load_config(default_config_path())
+    config['training']['device'] = 'cuda:0'
+
+    with pytest.raises(ValueError, match='Local multiprocessing requires'):
+        validate_config(config, mode='local')
+
+    # Distributed workers own their CUDA model and synchronize through Redis.
+    validate_config(config, mode='trainer')

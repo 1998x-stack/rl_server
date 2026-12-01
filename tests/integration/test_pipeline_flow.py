@@ -17,20 +17,28 @@ class TestDQNCreateSampleTrainCycle:
     def test_full_cycle(self):
         from rl_server.algorithms.dqn.network import DQNGymClassicNet
         from rl_server.algorithms.dqn.calculator import DQNGymClassicCalculate
+        from rl_server.core.messages import Transition
 
         net = DQNGymClassicNet()
         calc = DQNGymClassicCalculate(net)
 
-        # Generate synthetic samples: [state, action, reward, version, done]
-        # DQN calculator uses indices 0,1,2,4 (state, action, reward, done)
+        # Generate complete, typed transitions.
         samples = []
         for i in range(300):
             state = np.random.randn(4).astype(np.float32)
             action = np.random.randint(0, 2)
             reward = np.random.randn()
-            version = 0
             done = bool(np.random.random() < 0.1)
-            samples.append([state, action, reward, version, done])
+            next_state = np.random.randn(4).astype(np.float32)
+            samples.append(Transition(
+                state=state,
+                action=action,
+                reward=reward,
+                terminated=done,
+                truncated=False,
+                next_state=next_state,
+                model_version=0,
+            ))
 
         model_dict = {'TRAIN_VERSION': 0}
         params_before = [p.data.clone() for p in net.parameters()]
@@ -99,7 +107,7 @@ class TestCheckpointRoundTripWithRealNet:
 
         net2 = DQNGymClassicNet()
         version = load_model(net2, 'dqn_test', '1', base_dir=str(tmp_path))
-        assert version == '1'
+        assert version == 1
 
         actual_output = net2(test_input).detach()
         assert torch.allclose(expected_output, actual_output)

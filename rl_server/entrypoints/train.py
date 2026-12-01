@@ -1,18 +1,20 @@
 # -*- coding: utf-8 -*-
 """本地多进程训练入口：Trainer / Sampler / Checker 与主进程梯度聚合。
 """
-import os
 import argparse
 import time
 import queue
 import torch.multiprocessing as mp
-import numpy as np
 
 from rl_server.utils.logging import Log
 from rl_server.utils.process import setup_mp, setup_seed, should_exit, setup_signal_handlers
 from rl_server.utils.checkpoint import save_model, load_model
+from rl_server.core.gradients import accumulate_gradients, average_gradients, is_stale
 from rl_server.config.loader import load_config
-from rl_server.algorithms import create_net, set_device
+from rl_server.config.paths import default_config_path
+from rl_server.config.schema import validate_config
+from rl_server.algorithms import create_net, default_registry, set_context_from_config
+from rl_server.plugins import bootstrap_plugins
 from rl_server.workers.sampler import SamplerWorker
 from rl_server.workers.trainer import TrainerWorker
 from rl_server.workers.checker import CheckerWorker
@@ -47,12 +49,12 @@ def main():
     setup_seed()
     setup_signal_handlers()
 
-    config_path = args.config or os.path.join(
-        os.path.abspath(os.path.dirname(__file__)), '..', 'config', 'default.yaml'
-    )
+    config_path = args.config or default_config_path()
     config = load_config(config_path, args.override)
+    validate_config(config, mode='local')
 
     train_log = Log("train_main_local")
+    bootstrap_plugins(config, default_registry, train_log)
 
     env_name = args.env_name or config.get('training', {}).get('env_name', 'DQNGymClassic')
     model_prefix = args.prefix
@@ -67,13 +69,14 @@ def main():
     num_update_grads = training_cfg.get('num_update_grads', 1)
     checkpoint_interval = training_cfg.get('checkpoint_interval', 100)
     max_versions = training_cfg.get('max_versions', 10000)
+    max_gradient_staleness = training_cfg.get('max_gradient_staleness', 10)
     enable_checker = training_cfg.get('enable_checker', True)
 
     grads_queue = mp.Queue(maxsize=queues_cfg.get('len_grads_queue', 1000))
     sample_queue = mp.Queue(maxsize=queues_cfg.get('len_sample_queue', 1000))
 
     device_str = training_cfg.get('device', 'cpu')
-    set_device(env_name, device_str)
+    set_context_from_config(env_name, config)
     train_log.log_info(f"Using device: {device_str}")
 
     train_net = create_net(env_name)
@@ -161,7 +164,10 @@ def main():
 
             if grads_count >= num_update_grads:
                 current_train_version += 1
-                train_net.update_state(current_train_version, grads_buffer)
+                train_net.update_state(
+                    current_train_version,
+                    average_gradients(grads_buffer, grads_count),
+                )
                 model_dict['TRAIN_VERSION'] = current_train_version
 
                 # Write training metrics to TensorBoard
@@ -187,12 +193,14 @@ def main():
                 try:
                     grads_info = grads_queue.get(block=False)
                     grads_item = grads_info['grads']
+                    if (
+                        is_stale(grads_info.get('grads_version'), current_train_version, max_gradient_staleness)
+                        or is_stale(grads_info.get('sample_version'), current_train_version, max_gradient_staleness)
+                    ):
+                        train_log.warning('Discarding stale gradient payload')
+                        continue
+                    grads_buffer = accumulate_gradients(grads_buffer, grads_item)
                     grads_count += 1
-                    if grads_buffer is None:
-                        grads_buffer = grads_item
-                    else:
-                        for target_grad, grad in zip(grads_buffer, grads_item):
-                            np.add(target_grad, grad, out=target_grad)
                 except queue.Empty:
                     pass
             if current_train_version > 0 and current_train_version % 10 == 0:
@@ -201,7 +209,7 @@ def main():
                     hb = model_dict.get(f'trainer_heartbeat_{i}', 0)
                     if now - hb > 30:
                         train_log.log_info(f"Trainer {i} heartbeat stale ({now - hb:.0f}s since last)")
-            time.sleep(0)
+            time.sleep(0.01)
         except Exception:
             train_log.log_exception()
 

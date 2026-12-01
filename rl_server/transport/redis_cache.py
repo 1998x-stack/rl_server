@@ -43,7 +43,6 @@ def _retry(max_retries=3, base_delay=1.0):
                             self.conn.ping()
                         except Exception:
                             self._reconnect()
-            self.log.log_exception()
             raise last_exception
         return wrapper
     return decorator
@@ -67,6 +66,7 @@ class RedisCache:
     sample_model_name = 'sample_model'
 
     grads_name = 'grads'
+    schema_version = 1
 
     def __init__(self, log: Log, redis_config: Dict):
         """连接 Redis 连接池并执行连通性检查。
@@ -80,6 +80,7 @@ class RedisCache:
         """
         self.log = log
         self.redis_config = redis_config
+        self.namespace = str(redis_config.get('namespace', '')).strip(':')
         pool_size = int(redis_config.get('pool_size', 10))
         self.pool = redis.ConnectionPool(
             host=redis_config['ip'],
@@ -125,9 +126,25 @@ class RedisCache:
         except Exception:
             return False
 
+    def _key(self, name: str) -> str:
+        """Return a run-scoped key while preserving legacy unscoped clients."""
+        namespace = getattr(self, 'namespace', '')
+        return f'{namespace}:{name}' if namespace else name
+
     def clear_data(self):
-        """清空当前 Redis 数据库（``FLUSHALL``），慎用。"""
-        self.conn.flushall()
+        """Delete only rl_server keys in this run namespace."""
+        names = {
+            self.version_name,
+            self.model_name,
+            self.exps_name,
+            self.exit_flag_name,
+            self.train_version_name,
+            self.train_model_name,
+            self.sample_version_name,
+            self.sample_model_name,
+            self.grads_name,
+        }
+        self.conn.delete(*(self._key(name) for name in names))
 
     def set_exit_flag(self, exit_flag: bool):
         """写入全局退出标志，供远程 worker 轮询。
@@ -139,8 +156,10 @@ class RedisCache:
             成功返回 ``True``，异常时返回 ``False``。
         """
         try:
-            self.conn.set(RedisCache.exit_flag_name, int(exit_flag))
+            self.conn.set(self._key(RedisCache.exit_flag_name), int(exit_flag))
             return True
+        except redis.ConnectionError:
+            raise
         except Exception:
             self.log.log_exception()
             return False
@@ -152,11 +171,13 @@ class RedisCache:
             已设置时为 ``0`` 或 ``1`` 的整数；未设置时为 ``None``；异常时为 ``None``。
         """
         try:
-            exit_flag = self.conn.get(RedisCache.exit_flag_name)
+            exit_flag = self.conn.get(self._key(RedisCache.exit_flag_name))
             if exit_flag is not None:
                 return int(exit_flag)
             else:
                 return None
+        except redis.ConnectionError:
+            raise
         except Exception:
             self.log.log_exception()
             return None
@@ -173,11 +194,24 @@ class RedisCache:
             成功返回 ``True``，否则 ``False``。
         """
         try:
-            model_dict = pickle.dumps(model.state_dict(), protocol=pickle.HIGHEST_PROTOCOL)
+            normalized_version = int(version)
+            payload = {
+                'schema_version': self.schema_version,
+                'version': normalized_version,
+                'state_dict': {
+                    name: tensor.detach().cpu()
+                    for name, tensor in model.state_dict().items()
+                },
+            }
+            model_dict = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
             model_dict = zlib.compress(model_dict)
-            self.conn.set(RedisCache.train_model_name, model_dict)
-            self.conn.set(RedisCache.train_version_name, int(version))
+            with self.conn.pipeline(transaction=True) as pipeline:
+                pipeline.set(self._key(RedisCache.train_model_name), model_dict)
+                pipeline.set(self._key(RedisCache.train_version_name), normalized_version)
+                pipeline.execute()
             return True
+        except redis.ConnectionError:
+            raise
         except Exception:
             self.log.log_exception()
             return False
@@ -189,11 +223,13 @@ class RedisCache:
             整数版本或 ``None``（未设置或出错）。
         """
         try:
-            version = self.conn.get(RedisCache.train_version_name)
+            version = self.conn.get(self._key(RedisCache.train_version_name))
             if version is not None:
                 return int(version)
             else:
                 return None
+        except redis.ConnectionError:
+            raise
         except Exception:
             self.log.log_exception()
             return None
@@ -208,16 +244,50 @@ class RedisCache:
             成功加载返回 ``True``，无数据或失败返回 ``False``。
         """
         try:
-            result = self.conn.get(RedisCache.train_model_name)
+            result = self.conn.get(self._key(RedisCache.train_model_name))
             if result is not None:
-                model_dict = pickle.loads(zlib.decompress(result))
+                payload = pickle.loads(zlib.decompress(result))
+                # Accept pre-envelope payloads for rolling upgrades.
+                model_dict = payload.get('state_dict') if (
+                    isinstance(payload, dict) and 'schema_version' in payload
+                ) else payload
                 model.load_state_dict(model_dict)
                 return True
             else:
                 return False
+        except redis.ConnectionError:
+            raise
         except Exception:
             self.log.log_exception()
             return False
+
+    def get_train_version_model(self, model: nn.Module):
+        """Atomically read and load a consistent model/version snapshot."""
+        try:
+            model_data, version_data = self.conn.mget(
+                self._key(RedisCache.train_model_name),
+                self._key(RedisCache.train_version_name),
+            )
+            if model_data is None or version_data is None:
+                return None
+            version = int(version_data)
+            payload = pickle.loads(zlib.decompress(model_data))
+            if isinstance(payload, dict) and 'schema_version' in payload:
+                payload_version = int(payload.get('version', version))
+                if payload_version != version:
+                    raise ValueError(
+                        f'Inconsistent model snapshot: payload={payload_version}, key={version}'
+                    )
+                state_dict = payload['state_dict']
+            else:
+                state_dict = payload
+            model.load_state_dict(state_dict)
+            return version
+        except redis.ConnectionError:
+            raise
+        except Exception:
+            self.log.log_exception()
+            return None
 
     @_retry()
     def push_exps(self, exps: List, sample_version: int):
@@ -232,12 +302,15 @@ class RedisCache:
         """
         try:
             exps_info = dict()
+            exps_info['schema_version'] = self.schema_version
             exps_info['exps'] = exps
             exps_info['sample_version'] = sample_version
             exps_info = pickle.dumps(exps_info, protocol=pickle.HIGHEST_PROTOCOL)
             exps_info = zlib.compress(exps_info)
-            self.conn.lpush(RedisCache.exps_name, exps_info)
+            self.conn.lpush(self._key(RedisCache.exps_name), exps_info)
             return True
+        except redis.ConnectionError:
+            raise
         except Exception:
             self.log.log_exception()
             return False
@@ -249,7 +322,7 @@ class RedisCache:
             ``(exps, sample_version)``；无数据或超时/错误时为 ``(None, None)``。
         """
         try:
-            exps_info = self.conn.brpop(RedisCache.exps_name, timeout=5)
+            exps_info = self.conn.brpop(self._key(RedisCache.exps_name), timeout=5)
             if exps_info is None:
                 self._pop_exps_timeouts += 1
                 if self._pop_exps_timeouts % 10 == 0:
@@ -257,7 +330,10 @@ class RedisCache:
                 return None, None
             exps_info = zlib.decompress(exps_info[1])
             exps_info = pickle.loads(exps_info)
+            self._validate_schema(exps_info)
             return exps_info['exps'], exps_info['sample_version']
+        except redis.ConnectionError:
+            raise
         except Exception:
             self.log.log_exception()
             return None, None
@@ -276,13 +352,16 @@ class RedisCache:
         """
         try:
             grads_info = dict()
+            grads_info['schema_version'] = self.schema_version
             grads_info['grads'] = serialize_gradients(grads)  # numpy 优化序列化
             grads_info['grads_version'] = grads_version
             grads_info['sample_version'] = sample_version
             grads_info = pickle.dumps(grads_info, protocol=pickle.HIGHEST_PROTOCOL)
             grads_info = zlib.compress(grads_info)
-            self.conn.lpush(RedisCache.grads_name, grads_info)
+            self.conn.lpush(self._key(RedisCache.grads_name), grads_info)
             return True
+        except redis.ConnectionError:
+            raise
         except Exception:
             self.log.log_exception()
             return False
@@ -294,7 +373,7 @@ class RedisCache:
             ``(grads, grads_version, sample_version)``；无数据或失败时为三元 ``None``。
         """
         try:
-            grads_info = self.conn.brpop(RedisCache.grads_name, timeout=5)
+            grads_info = self.conn.brpop(self._key(RedisCache.grads_name), timeout=5)
             if grads_info is None:
                 self._pop_grads_timeouts += 1
                 if self._pop_grads_timeouts % 10 == 0:
@@ -302,8 +381,17 @@ class RedisCache:
                 return None, None, None
             grads_info = zlib.decompress(grads_info[1])
             grads_info = pickle.loads(grads_info)
+            self._validate_schema(grads_info)
             grads_info['grads'] = deserialize_gradients(grads_info['grads'])  # numpy 反序列化
             return grads_info['grads'], grads_info['grads_version'], grads_info['sample_version']
+        except redis.ConnectionError:
+            raise
         except Exception:
             self.log.log_exception()
             return None, None, None
+
+    def _validate_schema(self, payload: Dict) -> None:
+        """Reject messages from an incompatible future transport schema."""
+        version = payload.get('schema_version', 0)
+        if version not in (0, self.schema_version):
+            raise ValueError(f'Unsupported Redis payload schema: {version}')

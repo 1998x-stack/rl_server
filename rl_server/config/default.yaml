@@ -4,6 +4,7 @@ redis:
     port: 6379
     db: 0
     password: "${REDIS_PASSWORD:}"
+
   exps:
     host: "${REDIS_EXPS_HOST:localhost}"
     port: 6379
@@ -14,6 +15,10 @@ redis:
     port: 6379
     db: 2
     password: "${REDIS_PASSWORD:}"
+
+runtime:
+  mode: "local"
+  run_id: "${RL_SERVER_RUN_ID:default}"
 
 training:
   env_name: "DQNGymClassic"
@@ -27,6 +32,7 @@ training:
   version_update_calculate_model: 1
   checkpoint_interval: 100
   max_versions: 10000
+  max_gradient_staleness: 10
 
 queues:
   len_grads_queue: 1000

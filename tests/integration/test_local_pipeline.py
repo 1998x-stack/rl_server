@@ -10,6 +10,7 @@ if not hasattr(np, 'bool8'):
 from rl_server.algorithms.dqn.network import DQNGymClassicNet
 from rl_server.algorithms.dqn.agent import DQNGymClassicAgent
 from rl_server.algorithms.dqn.calculator import DQNGymClassicCalculate
+from rl_server.core.messages import Transition
 
 
 @pytest.mark.integration
@@ -27,9 +28,10 @@ class TestLocalDQNPipeline:
         assert len(exps_list) > 0
         assert len(exps_list[0]) > 0
 
-        # Each sample is [state, action, reward, done, train_version]
+        # Each sample carries a named, complete transition contract.
         first_sample = exps_list[0][0]
-        assert len(first_sample) == 5
+        assert isinstance(first_sample, Transition)
+        assert first_sample.model_version == 0
 
         # Create calculate module and fill its experience buffer
         calc = DQNGymClassicCalculate(net)

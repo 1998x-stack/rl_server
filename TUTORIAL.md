@@ -502,24 +502,33 @@ class MyAlgoCalculate(AlgoBaseCalculate):
         return [grads], train_version
 ```
 
-### Step 5: Register the Algorithm
+### Step 5: Expose the Algorithm Plugin
 
-Add a new branch in `rl_server/algorithms/__init__.py`:
+Create `my_package/plugin.py`:
 
 ```python
-def _lazy_load(env_name: str):
-    try:
-        # ... existing branches ...
-        elif env_name == 'MyAlgo':
-            from rl_server.algorithms.my_algo.network import MyAlgoNet
-            from rl_server.algorithms.my_algo.agent import MyAlgoAgent
-            from rl_server.algorithms.my_algo.calculator import MyAlgoCalculate
-            register(env_name, MyAlgoNet, MyAlgoAgent, MyAlgoCalculate)
-        else:
-            raise ValueError(f"Unknown algorithm: {env_name}")
-    except ImportError as e:
-        raise ValueError(f"Failed to load algorithm {env_name}: {e}")
+from rl_server.contracts import AlgorithmSpec
+from .network import MyAlgoNet
+from .agent import MyAlgoAgent
+from .calculator import MyAlgoCalculate
+
+plugin = AlgorithmSpec(
+    name='MyAlgo',
+    create_net=lambda context: MyAlgoNet(),
+    create_agent=lambda context, net, is_checker: MyAlgoAgent(net, is_checker),
+    create_learner=lambda context, net: MyAlgoCalculate(net),
+)
 ```
+
+Expose it from that package's `pyproject.toml`:
+
+```toml
+[project.entry-points."rl_server.algorithms"]
+my_algo = "my_package.plugin:plugin"
+```
+
+After installing the package, run `rl-server-plugins validate`. No core
+`rl_server` source changes are required.
 
 ### Step 6: Train
 

@@ -1,470 +1,285 @@
 # -*- coding: utf-8 -*-
-"""MuJoCo 连续控制上的 TD3：双 Q、延迟策略更新与目标策略平滑。
-"""
-import torch
-import torch.nn as nn
-import gymnasium as gym
-import numpy as np
-from gymnasium.spaces.box import Box
-from torch.distributions.normal import Normal
-from torch.nn import functional as F
+"""TD3 for continuous-control Gymnasium environments."""
 from types import SimpleNamespace
 
-from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.noisy import NoisyLinear
+import gymnasium as gym
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from gymnasium.spaces import Box
+
+from rl_server.core.base import AlgoBaseAgent, AlgoBaseCalculate, AlgoBaseNet, layer_init
+from rl_server.core.buffers import Experience, ExperienceBuffer
+from rl_server.core.messages import Transition
+
+
+def _env(name, obs, act, hidden):
+    return SimpleNamespace(ENV_NAME=name, OBS_DIM=obs, ACT_DIM=act, HIDDEN_DIM=hidden)
+
 
 TRAIN_ENVS = {
-    'Swimmer': SimpleNamespace(**{
-        'ENV_NAME': "Swimmer-v4",
-        'OBS_DIM': 8,
-        'ACT_DIM': 2,
-        'HIDDEN_DIM': 32,
-        'USE_NOISE': True
-    }),
-    'HalfCheetah': SimpleNamespace(**{
-        'ENV_NAME': "HalfCheetah-v4",
-        'OBS_DIM': 17,
-        'ACT_DIM': 6,
-        'HIDDEN_DIM': 64,
-        'USE_NOISE': True
-    }),
-    'Ant': SimpleNamespace(**{
-        'ENV_NAME': "Ant-v4",
-        'OBS_DIM': 27,
-        'ACT_DIM': 8,
-        'HIDDEN_DIM': 256,
-        'USE_NOISE': True
-    }),
-    'Hopper': SimpleNamespace(**{
-        'ENV_NAME': "Hopper-v4",
-        'OBS_DIM': 11,
-        'ACT_DIM': 3,
-        'HIDDEN_DIM': 64,
-        'USE_NOISE': True
-    }),
-    'Pusher': SimpleNamespace(**{
-        'ENV_NAME': "Pusher-v5",
-        'OBS_DIM': 23,
-        'ACT_DIM': 7,
-        'HIDDEN_DIM': 128,
-        'USE_NOISE': True
-    }),
-    'Humanoid': SimpleNamespace(**{
-        'ENV_NAME': "Humanoid-v4",
-        'OBS_DIM': 376,
-        'ACT_DIM': 17,
-        'HIDDEN_DIM': 512,
-        'USE_NOISE': True
-    }),
-    'Walker2d': SimpleNamespace(**{
-        'ENV_NAME': "Walker2d-v4",
-        'OBS_DIM': 17,
-        'ACT_DIM': 6,
-        'HIDDEN_DIM': 64,
-        'USE_NOISE': True
-    }),
-    'Manipulator': SimpleNamespace(**{
-        'ENV_NAME': "UR5e-v0",
-        'OBS_DIM': 28,
-        'ACT_DIM': 6,
-        'HIDDEN_DIM': 256,
-        'USE_NOISE': True
-    }),
-    'Reacher3D': SimpleNamespace(**{
-        'ENV_NAME': "Reacher-v4",
-        'OBS_DIM': 11,
-        'ACT_DIM': 2,
-        'HIDDEN_DIM': 128,
-        'USE_NOISE': True
-    }),
-    'Quadruped': SimpleNamespace(**{
-        'ENV_NAME': "AntMaze-v0",
-        'OBS_DIM': 132,
-        'ACT_DIM': 12,
-        'HIDDEN_DIM': 512,
-        'USE_NOISE': True
-    }),
-    'Bronchoscope': SimpleNamespace(**{
-        'ENV_NAME': "Bronchoscope-v0",
-        'OBS_DIM': 45,
-        'ACT_DIM': 3,
-        'HIDDEN_DIM': 256,
-        'USE_NOISE': True
-    }),
-    'HumanoidStandup': SimpleNamespace(**{
-        'ENV_NAME': "HumanoidStandup-v4",
-        'OBS_DIM': 376,
-        'ACT_DIM': 17,
-        'HIDDEN_DIM': 512,
-        'USE_NOISE': True
-    })
+    'Swimmer': _env('Swimmer-v4', 8, 2, 64),
+    'HalfCheetah': _env('HalfCheetah-v4', 17, 6, 256),
+    'Ant': _env('Ant-v4', 27, 8, 256),
+    'Hopper': _env('Hopper-v4', 11, 3, 256),
+    'Pusher': _env('Pusher-v5', 23, 7, 256),
+    'Humanoid': _env('Humanoid-v4', 376, 17, 512),
+    'Walker2d': _env('Walker2d-v4', 17, 6, 256),
+    'Manipulator': _env('UR5e-v0', 28, 6, 256),
+    'Reacher3D': _env('Reacher-v4', 11, 2, 128),
+    'Quadruped': _env('AntMaze-v0', 132, 12, 512),
+    'Bronchoscope': _env('Bronchoscope-v0', 45, 3, 256),
+    'HumanoidStandup': _env('HumanoidStandup-v4', 376, 17, 512),
 }
 
 current_env_name = 'Swimmer'
 
-# Training parameters
-TRAIN_CONFIG = dict()
-TRAIN_CONFIG['GAE_LAMBDA'] = 0.95
-TRAIN_CONFIG['GAMMA'] = 0.99
-TRAIN_CONFIG['CLIP_COEF'] = 0.2
-TRAIN_CONFIG['MAX_CLIP_COEF'] = 2
-TRAIN_CONFIG['ENT_COEF'] = 0.001
-TRAIN_CONFIG['VLAUE_COEF'] = 1
-TRAIN_CONFIG['q_coef'] = 1
-TRAIN_CONFIG['q_mu_coef'] = 0.003
-TRAIN_CONFIG['mu_probs_coef'] = 0.002
-TRAIN_CONFIG['IS_CLIP_VALUE_LOSS'] = False
-TRAIN_CONFIG['LEARNING_RATE'] = 2.5e-4
-# Ablation: which ratio/pg_loss variant to use for final policy gradient
-# 'mixed' (default), 'discrete', 'prod', 'avg_discrete_prod'
-TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'mixed'
+TRAIN_CONFIG = {
+    'GAMMA': 0.99,
+    'BATCH_SIZE': 256,
+    'LEARNING_RATE': 3e-4,
+    'TAU': 0.005,
+    'POLICY_NOISE': 0.2,
+    'NOISE_CLIP': 0.5,
+    'POLICY_DELAY': 2,
+    'EXPLORATION_NOISE': 0.1,
+}
 
-# Model and environment config
-MODEL_CONFIG = dict()
-MODEL_CONFIG['NUM_ENVS'] = 32
-MODEL_CONFIG['NUM_STEPS'] = 1000
-MODEL_CONFIG['OBS_SPACE'] = (8,)
-MODEL_CONFIG['ACTION_SHAPE'] = Box(-1.0, 1.0, (6,), np.float32)
-MODEL_CONFIG['DEVICE'] = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-MODEL_CONFIG['MAX_ACTION'] = 1.0
+MODEL_CONFIG = {
+    'NUM_ENVS': 32,
+    'NUM_STEPS': 1000,
+    'OBS_SPACE': (8,),
+    'ACTION_SHAPE': Box(-1.0, 1.0, (2,), np.float32),
+    'DEVICE': torch.device('cuda:0' if torch.cuda.is_available() else 'cpu'),
+    'MAX_ACTION': 1.0,
+}
+
+MAX_BUFFER_SIZE = 100000
+
+
+def _mlp(input_dim, hidden_dim, output_dim, final_activation=None):
+    layers = [
+        layer_init(nn.Linear(input_dim, hidden_dim)),
+        nn.ReLU(),
+        layer_init(nn.Linear(hidden_dim, hidden_dim)),
+        nn.ReLU(),
+        layer_init(nn.Linear(hidden_dim, output_dim), std=0.01),
+    ]
+    if final_activation is not None:
+        layers.append(final_activation)
+    return nn.Sequential(*layers)
 
 
 class MujocoNormalQNet(AlgoBaseNet):
-    """确定性策略网络 + 双 Q 网络及目标副本（TD3 结构）。"""
+    """Deterministic actor with independent twin Q critics."""
 
     def __init__(self):
-        super(MujocoNormalQNet, self).__init__()
-
-        obs_dim = TRAIN_ENVS[current_env_name].OBS_DIM
-        act_dim = TRAIN_ENVS[current_env_name].ACT_DIM
-        hide_dim = TRAIN_ENVS[current_env_name].HIDDEN_DIM
-
-        if TRAIN_ENVS[current_env_name].USE_NOISE:
-            self.noise_layer_out = NoisyLinear(hide_dim, act_dim)
-            self.noise_layer_hide = NoisyLinear(hide_dim, hide_dim)
-
-            self.mu = nn.Sequential(
-                layer_init(nn.Linear(obs_dim, hide_dim)),
-                nn.ReLU(),
-                layer_init(nn.Linear(hide_dim, hide_dim)),
-                nn.ReLU(),
-                self.noise_layer_hide,
-                nn.ReLU(),
-                self.noise_layer_out,
-                nn.Tanh()
-            )
-        else:
-            self.mu = nn.Sequential(
-                layer_init(nn.Linear(obs_dim, hide_dim)),
-                nn.ReLU(),
-                layer_init(nn.Linear(hide_dim, hide_dim)),
-                nn.ReLU(),
-                layer_init(nn.Linear(hide_dim, act_dim)),
-                nn.Tanh()
-            )
-
-        log_std = -0.5 * np.ones(act_dim, dtype=np.float32)
-        self.log_std = nn.Parameter(torch.as_tensor(log_std))
-
-        self.q_value = nn.Sequential(
-            layer_init(nn.Linear(obs_dim + act_dim, hide_dim)),
-            nn.ReLU(),
-            layer_init(nn.Linear(hide_dim, hide_dim)),
-            nn.ReLU(),
-            layer_init(nn.Linear(hide_dim, 1)),
+        super().__init__()
+        environment = TRAIN_ENVS[current_env_name]
+        self.max_action = MODEL_CONFIG['MAX_ACTION']
+        self.actor = _mlp(
+            environment.OBS_DIM,
+            environment.HIDDEN_DIM,
+            environment.ACT_DIM,
+            nn.Tanh(),
         )
-
-        self.value = nn.Sequential(
-            layer_init(nn.Linear(obs_dim, hide_dim)),
-            nn.ReLU(),
-            layer_init(nn.Linear(hide_dim, hide_dim)),
-            nn.ReLU(),
-            layer_init(nn.Linear(hide_dim, 1))
-        )
-
-    def get_distributions(self, states):
-        mus = self.mu(states)
-        dists = Normal(mus, torch.exp(self.log_std))
-        return dists
+        critic_input = environment.OBS_DIM + environment.ACT_DIM
+        self.q1 = _mlp(critic_input, environment.HIDDEN_DIM, 1)
+        self.q2 = _mlp(critic_input, environment.HIDDEN_DIM, 1)
+        self.configure_optimizer(TRAIN_CONFIG['LEARNING_RATE'])
 
     def forward(self, states):
-        mus = self.mu(states)
-        return mus
+        return self.actor(states) * self.max_action
 
     def get_sample_data(self, states):
-        dists = self.get_distributions(states)
-        actions = dists.sample()
-        log_probs = dists.log_prob(actions)
-        return actions, log_probs
+        """Compatibility method returning deterministic actions and zero log-probs."""
+        actions = self(states)
+        return actions, torch.zeros_like(actions)
 
     def get_check_data(self, states):
-        dists = self.get_distributions(states)
-        mus = self.mu(states)
-        return mus, dists.entropy()
+        actions = self(states)
+        return actions, torch.zeros_like(actions)
 
-    def get_calculate_data(self, states, actions):
-        values = self.value(states)
-        dists = self.get_distributions(states)
-        log_probs = dists.log_prob(actions)
-        return values, log_probs, dists.entropy()
-
-    def update_state(self, version, grads_buffer):
-        train_optim = torch.optim.Adam(params=self.parameters(), lr=TRAIN_CONFIG['LEARNING_RATE'])
-        train_optim.zero_grad()
-        for param, grad in zip(self.parameters(), grads_buffer):
-            param.grad = torch.FloatTensor(grad)
-        train_optim.step()
-
-        if TRAIN_ENVS[current_env_name].USE_NOISE:
-            self.noise_layer_out.sample_noise()
-            self.noise_layer_hide.sample_noise()
-
-    def get_q_values(self, states, actions, next_states):
-        q_input = torch.cat((states, actions), -1)
-        q_values = self.q_value(q_input)
-
-        next_dists = self.get_distributions(next_states)
-        next_actions = next_dists.sample()
-        q_input = torch.cat((next_states, next_actions), -1)
-        ref_q_values = self.q_value(q_input)
-
-        return q_values, ref_q_values
+    def get_q_values(self, states, actions):
+        inputs = torch.cat((states, actions), dim=-1)
+        return self.q1(inputs), self.q2(inputs)
 
     def get_mu_q_values(self, states):
-        mus = self.mu(states)
-        noise = torch.randn_like(mus)
-        mu_actions = mus + torch.exp(self.log_std) * noise
+        actions = self(states)
+        return self.q1(torch.cat((states, actions), dim=-1))
 
-        q_input = torch.cat((states, mu_actions), -1)
-        mu_q_values = self.q_value(q_input)
-        return mu_q_values
+    def update_state(self, version, grads_buffer):
+        parameters = list(self.parameters())
+        if len(parameters) != len(grads_buffer):
+            raise ValueError(
+                f'Gradient count mismatch: expected {len(parameters)}, got {len(grads_buffer)}'
+            )
+        self._optimizer.zero_grad()
+        actor_ids = {id(parameter) for parameter in self.actor.parameters()}
+        update_actor = version % TRAIN_CONFIG['POLICY_DELAY'] == 0
+        for index, (parameter, gradient) in enumerate(zip(parameters, grads_buffer)):
+            if gradient is None:
+                raise ValueError(f'Gradient {index} is None')
+            tensor = torch.as_tensor(
+                gradient, dtype=parameter.dtype, device=parameter.device
+            )
+            if tensor.shape != parameter.shape:
+                raise ValueError(f'Gradient {index} shape mismatch')
+            if update_actor or id(parameter) not in actor_ids:
+                parameter.grad = tensor
+        self._optimizer.step()
 
 
 class MujocoNormalQAgent(AlgoBaseAgent):
-    """带探索噪声的确定性策略 rollout 与评估。"""
+    """Collect deterministic-policy transitions with Gaussian exploration."""
 
-    def __init__(self, sample_net: MujocoNormalQNet, is_checker):
-        super(MujocoNormalQAgent, self).__init__()
-        self.model_config = MODEL_CONFIG
+    def __init__(self, sample_net: MujocoNormalQNet, is_checker=False):
+        super().__init__()
         self.sample_net = sample_net
-        self.device = MODEL_CONFIG['DEVICE']
+        self.device = next(sample_net.parameters()).device
         self.num_steps = MODEL_CONFIG['NUM_STEPS']
         self.num_envs = MODEL_CONFIG['NUM_ENVS']
-
         env_name = TRAIN_ENVS[current_env_name].ENV_NAME
-
-        if not is_checker:
-            self.envs = [gym.make(env_name) for _ in range(self.num_envs)]
-            self.states = [self.envs[i].reset()[0] for i in range(self.num_envs)]
-        else:
-            print("MujocoNormalQ check mujoco env is", env_name)
+        if is_checker:
             self.envs = gym.make(env_name)
             self.states = self.envs.reset()[0]
+        else:
+            self.envs = [gym.make(env_name) for _ in range(self.num_envs)]
+            self.states = [environment.reset()[0] for environment in self.envs]
 
     def sample_multi_envs(self, model_dict):
-        exps = [[] for _ in range(self.num_envs)]
-
+        trajectories = [[] for _ in range(self.num_envs)]
         for _ in range(self.num_steps):
-            actions, log_probs = self._get_sample_actions(self.states)
-            for i in range(self.num_envs):
-                next_state_n, reward_n, done_n, truncated, _ = self.envs[i].step(actions[i])
-                if done_n:
-                    next_state_n = self.envs[i].reset()[0]
-
-                exps[i].append([self.states[i], actions[i], reward_n, done_n, log_probs[i], model_dict['TRAIN_VERSION']])
-                self.states[i] = next_state_n
-
-        return exps
+            actions = self._actions(self.states, explore=True)
+            for index, environment in enumerate(self.envs):
+                next_state, reward, terminated, truncated, _ = environment.step(
+                    actions[index]
+                )
+                trajectories[index].append(Transition(
+                    state=self.states[index],
+                    action=actions[index],
+                    reward=reward,
+                    terminated=terminated,
+                    truncated=truncated,
+                    next_state=next_state,
+                    model_version=model_dict['TRAIN_VERSION'],
+                ))
+                self.states[index] = (
+                    environment.reset()[0]
+                    if terminated or truncated
+                    else next_state
+                )
+        return trajectories
 
     def check_single_env(self):
-        step_record_dict = dict()
-
-        is_done = False
-        steps = 0
-        mus = []
         rewards = []
-        entropys = []
-
+        actions = []
         while True:
-            mu, entropy = self._get_single_action(self.states)
-            next_state_n, reward_n, is_done, truncated, _ = self.envs.step(mu)
-            if is_done:
-                next_state_n = self.envs.reset()[0]
-            self.states = next_state_n
-            rewards.append(reward_n)
-            mus.append(mu)
-            entropys.append(entropy)
-
-            steps += 1
-            if is_done:
+            action = self._actions([self.states], explore=False)[0]
+            next_state, reward, terminated, truncated, _ = self.envs.step(action)
+            rewards.append(reward)
+            actions.append(action)
+            self.states = next_state
+            if terminated or truncated:
+                self.states = self.envs.reset()[0]
                 break
-
-        step_record_dict['sum_rewards'] = np.sum(rewards)
-        step_record_dict['sum_entropys'] = np.sum(entropys)
-        step_record_dict['average_mus'] = np.mean(mus)
-
-        return step_record_dict
+        return {'sum_rewards': np.sum(rewards), 'average_mus': np.mean(actions)}
 
     @torch.no_grad()
-    def _get_sample_actions(self, states):
-        states_v = torch.Tensor(np.array(states))
-        actions, log_probs = self.sample_net.get_sample_data(states_v)
-        return actions.cpu().numpy(), log_probs.cpu().numpy()
-
-    @torch.no_grad()
-    def _get_single_action(self, state):
-        state_v = torch.Tensor(np.array(state))
-        mu, entropy = self.sample_net.get_check_data(state_v)
-        return mu.cpu().numpy(), entropy.cpu().numpy()
-
-
-Q_REPEAT_TIME = 1
+    def _actions(self, states, explore):
+        tensor = torch.as_tensor(
+            np.asarray(states), dtype=torch.float32, device=self.device
+        )
+        actions = self.sample_net(tensor)
+        if explore:
+            actions = actions + torch.randn_like(actions) * TRAIN_CONFIG['EXPLORATION_NOISE']
+        return actions.clamp(-self.sample_net.max_action, self.sample_net.max_action).cpu().numpy()
 
 
 class MujocoNormalQCalculate(AlgoBaseCalculate):
-    """TD3 的 Q 与策略损失，周期性软更新目标网络。"""
+    """Replay-buffer TD3 learner with twin targets and policy smoothing."""
 
-    def __init__(self, SHARE_MODEL: MujocoNormalQNet):
-        super(MujocoNormalQCalculate, self).__init__()
-        self.train_config = TRAIN_CONFIG
-        self.model_config = MODEL_CONFIG
-        self.share_model = SHARE_MODEL
-        self.device = self.model_config['DEVICE']
-        self.calculate_net = MujocoNormalQNet()
+    def __init__(self, share_model: MujocoNormalQNet):
+        super().__init__()
+        self.share_model = share_model
+        self.device = next(share_model.parameters()).device
+        self.calculate_net = MujocoNormalQNet().to(self.device)
+        self.target_net = MujocoNormalQNet().to(self.device)
+        self.buffer = ExperienceBuffer(MAX_BUFFER_SIZE)
+        self.batch_size = TRAIN_CONFIG['BATCH_SIZE']
+        self._target_initialized = False
 
     def generate_grads(self, samples, model_dict):
+        if not all(isinstance(sample, Transition) for sample in samples):
+            raise TypeError('TD3 samples must be Transition instances')
+        for sample in samples:
+            self.buffer.append(Experience(
+                sample.state,
+                sample.action,
+                sample.reward,
+                sample.bootstrap_terminal,
+                sample.next_state,
+            ))
+        if len(self.buffer) < self.batch_size:
+            raise ValueError('exps is not Enough')
 
         self.calculate_net.load_state_dict(self.share_model.state_dict())
-        self.calculate_net.to(self.device)
-        train_version = model_dict['TRAIN_VERSION']
+        if not self._target_initialized:
+            self.target_net.load_state_dict(self.calculate_net.state_dict())
+            self._target_initialized = True
 
-        gamma = self.train_config['GAMMA']
-        gae_lambda = self.train_config['GAE_LAMBDA']
-        ent_coef = self.train_config['ENT_COEF']
-        vf_coef = self.train_config['VLAUE_COEF']
-        q_coef = self.train_config['q_coef']
-        q_mu_coef = self.train_config['q_mu_coef']
-
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples])
-        s_log_probs = np.array([s[4] for s in samples])
-
-        t_states = torch.Tensor(s_states).to(self.device)
-        t_actions = torch.Tensor(s_actions).to(self.device)
-        old_log_probs = torch.Tensor(s_log_probs).to(self.device)
-
-        t_new_values, t_new_log_probs, t_entropys = self.calculate_net.get_calculate_data(t_states, t_actions)
-
-        with torch.no_grad():
-            rewards_t = torch.from_numpy(s_rewards[:-1]).float().to(self.device)
-            dones_t = torch.from_numpy(s_dones[:-1]).to(self.device).bool()
-            values_t = t_new_values[:-1].squeeze(-1)
-            next_values_t = t_new_values[1:].squeeze(-1)
-
-            deltas = rewards_t + gamma * next_values_t - values_t
-            deltas[dones_t] = rewards_t[dones_t] - values_t[dones_t]
-
-            advantages = torch.zeros(len(deltas) + 1, device=self.device)
-            gae = 0.0
-            for t in reversed(range(len(deltas))):
-                gae = deltas[t] + gamma * gae_lambda * (~dones_t[t]).float() * gae
-                advantages[t] = gae
-
-            t_advantages = advantages.unsqueeze(-1)
-            values_full = torch.cat([values_t, torch.zeros(1, device=self.device)])
-            t_returns = (advantages + values_full).unsqueeze(-1)
-
-        t_advantages = t_advantages.reshape(-1, 1)
-        t_returns = t_returns.reshape(-1, 1)
-
-        t_new_log_probs = t_new_log_probs.to(self.device)
-        old_log_probs = old_log_probs.to(self.device)
-
-        # discrete ratio
-        ratio1 = torch.exp(t_new_log_probs - old_log_probs)
-
-        # prod ratio
-        ratio2 = torch.exp(t_new_log_probs.sum(1) - old_log_probs.sum(1)).reshape(-1, 1).expand_as(ratio1)
-
-        # mixed ratio
-        ratio3 = (ratio1 + ratio2) / 2
-
-        # --- Ablation: pg_loss variants (controlled by TRAIN_CONFIG['PPO_LOSS_TYPE']) ---
-        pg_loss1 = self.get_pg_loss(ratio1, t_advantages)  # discrete
-        pg_loss2 = self.get_pg_loss(ratio2, t_advantages)  # prod
-        pg_loss3 = self.get_pg_loss(ratio3, t_advantages)  # mixed (default)
-        pg_loss4 = (pg_loss1 + pg_loss2) / 2               # avg discrete+prod
-
-        loss_type = self.train_config.get('PPO_LOSS_TYPE', 'mixed')
-        pg_loss_map = {
-            'discrete': pg_loss1,
-            'prod': pg_loss2,
-            'mixed': pg_loss3,
-            'avg_discrete_prod': pg_loss4,
-        }
-        pg_loss = -pg_loss_map[loss_type].mean()
-
-        v_loss = F.mse_loss(t_returns, t_new_values) * vf_coef
-
-        e_loss = -torch.mean(t_entropys) * ent_coef
-
-        loss = pg_loss + v_loss + e_loss
+        states, actions, rewards, dones, next_states = self.buffer.sample(
+            self.batch_size
+        )
+        states = torch.as_tensor(states, dtype=torch.float32, device=self.device)
+        actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
+        rewards = torch.as_tensor(rewards, dtype=torch.float32, device=self.device)
+        dones = torch.as_tensor(dones, dtype=torch.bool, device=self.device)
+        next_states = torch.as_tensor(
+            next_states, dtype=torch.float32, device=self.device
+        )
 
         self.calculate_net.zero_grad()
+        with torch.no_grad():
+            noise = torch.randn_like(actions) * TRAIN_CONFIG['POLICY_NOISE']
+            noise = noise.clamp(-TRAIN_CONFIG['NOISE_CLIP'], TRAIN_CONFIG['NOISE_CLIP'])
+            next_actions = (self.target_net(next_states) + noise).clamp(
+                -self.target_net.max_action, self.target_net.max_action
+            )
+            target_q1, target_q2 = self.target_net.get_q_values(
+                next_states, next_actions
+            )
+            not_done = (~dones).float().unsqueeze(1)
+            target = rewards.unsqueeze(1) + TRAIN_CONFIG['GAMMA'] * not_done * torch.min(
+                target_q1, target_q2
+            )
 
-        loss.backward()
+        q1, q2 = self.calculate_net.get_q_values(states, actions)
+        critic_loss = F.mse_loss(q1, target) + F.mse_loss(q2, target)
+        critic_loss.backward()
 
-        t_mu_q_values = self.calculate_net.get_mu_q_values(t_states)
-        # Disable Q network gradient propagation
-        for para in self.calculate_net.q_value.parameters():
-            para.requires_grad = False
+        critic_parameters = [
+            *self.calculate_net.q1.parameters(),
+            *self.calculate_net.q2.parameters(),
+        ]
+        for parameter in critic_parameters:
+            parameter.requires_grad_(False)
+        actor_loss = -self.calculate_net.get_mu_q_values(states).mean()
+        actor_loss.backward()
+        for parameter in critic_parameters:
+            parameter.requires_grad_(True)
 
-        q_mu_loss = -t_mu_q_values.mean() * q_mu_coef / (torch.exp(t_entropys.detach().sum()) + 1)
-        q_mu_loss.backward()
-
-        for para in self.calculate_net.q_value.parameters():
-            para.requires_grad = True
-
-        for _ in range(Q_REPEAT_TIME):
-            t_q_values, t_ref_q_values = self.calculate_net.get_q_values(t_states[:-1], t_actions[:-1], t_states[1:])
-
-            # Calculate Q-return
-            s_q_returns = []
-
-            with torch.no_grad():
-                for reward, done, ref_q_value in zip(s_rewards, s_dones, t_ref_q_values):
-                    if done:
-                        q_return = reward
-                    else:
-                        q_return = reward + gamma * ref_q_value
-
-                    s_q_returns.append(q_return)
-
-            t_q_returns = torch.Tensor(list(s_q_returns)).to(self.device)
-            t_q_returns = t_q_returns.reshape(-1, 1)
-
-            q_loss = F.mse_loss(t_q_values, t_q_returns) * q_coef / Q_REPEAT_TIME
-            q_loss.backward()
-
-        grads = [
-            param.grad.data.cpu().numpy()
-            if param.grad is not None else None
-            for param in self.calculate_net.parameters()
+        gradients = [
+            parameter.grad.detach().cpu().numpy()
+            if parameter.grad is not None else None
+            for parameter in self.calculate_net.parameters()
         ]
 
-        return [grads], train_version
-
-    def get_pg_loss(self, ratio, advantage):
-
-        clip_coef = self.train_config['CLIP_COEF']
-        max_clip_coef = self.train_config['MAX_CLIP_COEF']
-
-        base_value = ratio * advantage
-        clip_value = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef) * advantage
-        min_loss_policy = torch.min(base_value, clip_value)
-
-        max_loss_policy = torch.max(min_loss_policy, max_clip_coef * advantage)
-
-        return torch.where(advantage >= 0, min_loss_policy, max_loss_policy)
+        tau = TRAIN_CONFIG['TAU']
+        with torch.no_grad():
+            for target_parameter, source_parameter in zip(
+                self.target_net.parameters(), self.calculate_net.parameters()
+            ):
+                target_parameter.data.lerp_(source_parameter.data, tau)
+        return [gradients], model_dict['TRAIN_VERSION']

@@ -62,7 +62,7 @@ description: Algorithm details and environment support
 See the [Tutorial](https://github.com/1998x-stack/rl_server/blob/main/TUTORIAL.md#7-adding-a-new-algorithm) for a step-by-step walkthrough.
 
 Quick steps:
-1. Create `rl_server/algorithms/my_algo/` with `network.py`, `agent.py`, `calculator.py`
+1. Create an external package with Net, Agent, and Learner implementations
 2. Implement `AlgoBaseNet`, `AlgoBaseAgent`, `AlgoBaseCalculate`
-3. Add an `elif` branch in `rl_server/algorithms/__init__.py:_lazy_load()`
+3. Export an `AlgorithmSpec` through the `rl_server.algorithms` entry-point group
 4. Train: `python -m rl_server.entrypoints.train --env-name MyAlgo`

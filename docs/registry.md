@@ -1,117 +1,63 @@
 ---
 layout: default
-title: Algorithm Registry
-description: Lazy-loading algorithm registry and factory functions
+title: Algorithm Factory and Plugins
+description: Instance-based factories, lazy built-ins, and external discovery
 ---
 
-# Algorithm Registry
+# Algorithm Factory and Plugins
 
-The algorithm registry (`rl_server/algorithms/__init__.py`) is the central dispatch point for algorithm construction. It implements a **lazy-loading pattern** — algorithm subpackages are imported only on first use, keeping startup time and memory minimal.
+Algorithm construction is split into three responsibilities:
 
-## Architecture
+- `AlgorithmSpec` is the immutable Net / Agent / Learner construction contract.
+- `AlgorithmRegistry` stores specs or lazy providers and enforces name/API conflicts.
+- `AlgorithmFactory` resolves a spec, creates components, checks their types, and applies `AlgorithmContext.device`.
 
-```
-_REGISTRY = {}  # env_name → (NetClass, AgentClass, CalculateClass)
-
-create_net('DQNGymClassic')       → _lazy_load → DQNGymClassicNet()
-create_agent('MujocoNormal', net) → _lazy_load → MujocoNormalAgent(net)
-create_calculate('SACMujocoNormal', net) → _lazy_load → MujocoNormalQCalculate(net)
-```
-
-## Factory Functions
-
-### `create_net(env_name)`
+The compatibility functions remain available:
 
 ```python
-net = create_net('MujocoNormal')
+from rl_server.algorithms import create_net, create_agent, create_calculate
+
+net = create_net('DQNGymClassic')
+agent = create_agent('DQNGymClassic', net)
+learner = create_calculate('DQNGymClassic', net)
 ```
 
-- Returns a fresh network instance
-- Network parameters are initialized by the class constructor (random weights)
-- Called by: all entrypoints, worker constructors
+They delegate to `default_factory`; new application code should inject its own registry and factory to avoid global test or process state.
 
-### `create_agent(env_name, net, is_checker=False)`
+## Isolated Factory
 
 ```python
-agent = create_agent('MujocoNormal', net, is_checker=True)
+from rl_server.contracts import AlgorithmContext, AlgorithmSpec
+from rl_server.factories import AlgorithmFactory, AlgorithmRegistry
+
+registry = AlgorithmRegistry()
+registry.register(AlgorithmSpec(
+    name='MyAlgo',
+    create_net=lambda ctx: MyNet(),
+    create_agent=lambda ctx, net, check: MyAgent(net, check),
+    create_learner=lambda ctx, net: MyLearner(net),
+))
+factory = AlgorithmFactory(registry)
+net = factory.create_net('MyAlgo', AlgorithmContext(device='cpu'))
 ```
 
-- Returns an agent bound to the given network
-- `is_checker=True` → agent creates a single evaluation environment (instead of N parallel envs)
-- Called by: SamplerWorker, CheckerWorker, standalone sample.py/check.py
+Duplicate names are rejected unless an explicit replacement policy is used. API major versions other than `1` are rejected.
 
-### `create_calculate(env_name, net)`
+## External Plugins
 
-```python
-calc = create_calculate('MujocoNormal', net)
+An external package exposes an `AlgorithmSpec` or zero-argument provider:
+
+```toml
+[project.entry-points."rl_server.algorithms"]
+my_algo = "my_package.plugin:plugin"
 ```
 
-- Returns a gradient calculator bound to the shared model
-- Calculator creates its own mutable copy of the network for gradient computation
-- Called by: TrainerWorker, GradsAggregator
+Imports must not connect services, create environments, or allocate GPU memory. Construction belongs inside the spec callables. Diagnose installed plugins with:
 
-### `register(env_name, net_cls, agent_cls, calculate_cls)`
-
-Registers a triple of classes for a given environment name:
-
-```python
-register('DQNGymClassic', DQNGymClassicNet, DQNGymClassicAgent, DQNGymClassicCalculate)
+```bash
+rl-server-plugins list
+rl-server-plugins validate
+python -m rl_server.entrypoints.plugins validate --module my_package.plugin
 ```
 
-### `set_device(env_name, device)`
-
-Overrides `MODEL_CONFIG['DEVICE']` before network construction:
-
-```python
-set_device('MujocoNormal', 'cuda:0')
-```
-
-Uses `__import__` with `net_cls.__module__` introspection to find and modify the `MODEL_CONFIG_DEVICE` variable in the algorithm's module. This generic approach works for all registered algorithms without per-algorithm branches.
-
-**Must be called before `create_net()`**, because the network's `__init__` places parameters on `MODEL_CONFIG['DEVICE']`.
-
-## Lazy Loading
-
-`_lazy_load()` is called automatically when a factory function encounters an unknown `env_name`.
-
-### Registered Algorithms
-
-| env_name | Module | Net | Agent | Calculate |
-|----------|--------|-----|-------|-----------|
-| `DQNGymClassic` | `rl_server.algorithms.dqn.network` | `DQNGymClassicNet` | `DQNGymClassicAgent` | `DQNGymClassicCalculate` |
-| `DQNAtari` | `rl_server.algorithms.dqn.atari` | `AtariDQNNet` | `AtariDQNAgent` | `AtariDQNCalculate` |
-| `MujocoNormal` | `rl_server.algorithms.ppo.mujoco_normal` | `MujocoNormalNet` | `MujocoNormalAgent` | `MujocoNormalCalculate` |
-| `MicroRTS` | `rl_server.algorithms.ppo.microrts` | `MicroRTSNet` | `MicroRTSAgent` | `MicroRTSCalculate` |
-| `MujocoBeta` | `rl_server.algorithms.ppo.mujoco_beta` | `MujocoBetaNet` | `MujocoBetaAgent` | `MujocoBetaCalculate` |
-| `SACMujocoNormal` | `rl_server.algorithms.sac.mujoco_normal` | `MujocoNormalQNet` | `MujocoNormalQAgent` | `MujocoNormalQCalculate` |
-| `TD3MujocoNormal` | `rl_server.algorithms.td3.mujoco_normal` | `MujocoNormalQNet` | `MujocoNormalQAgent` | `MujocoNormalQCalculate` |
-
-### Error Handling
-
-```python
-if env_name == '...':
-    ...
-else:
-    raise ValueError(f"Unknown algorithm: {env_name}")
-```
-
-`ImportError` from missing dependencies (e.g., `gym_microrts` for MicroRTS) is caught and re-raised as `ValueError` with the original message.
-
-## Adding a New Algorithm
-
-1. **Create a subpackage**: `rl_server/algorithms/my_algo/` with files defining `MyNet(AlgoBaseNet)`, `MyAgent(AlgoBaseAgent)`, `MyCalculate(AlgoBaseCalculate)`
-2. **Add registration**: One `elif` branch in `_lazy_load()`:
-   ```python
-   elif env_name == 'MyAlgo':
-       from rl_server.algorithms.my_algo import MyNet, MyAgent, MyCalculate
-       register(env_name, MyNet, MyAgent, MyCalculate)
-   ```
-3. **Train**: `python -m rl_server.entrypoints.train --env-name MyAlgo`
-
-### Network Module Requirements
-
-Each algorithm's network module must export a module-level `MODEL_CONFIG_DEVICE` variable (used by `set_device()`). This is typically:
-
-```python
-MODEL_CONFIG_DEVICE = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-```
+`PluginManager` supports allowlists, explicit override policy, failure isolation, and development-module loading. Built-in algorithms remain lazy through the declarative providers in `rl_server/algorithms/builtin.py`.

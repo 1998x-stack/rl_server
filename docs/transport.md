@@ -108,7 +108,7 @@ Same timeout tracking as `pop_exps`.
 | `set_exit_flag(bool)` | Write `0` or `1` to `exit` key (with error logging) |
 | `get_exit_flag()` | Read and parse `exit` key → `int` or `None` |
 | `health_check()` | `PING` → `True`/`False` |
-| `clear_data()` | `FLUSHALL` — deletes everything. **Handle with care.** |
+| `clear_data()` | Delete only known keys under the configured `runtime.run_id` namespace |
 | `_reconnect()` | Close old connection, create new single-client connection (no pool) |
 
 ### Retry Decorator

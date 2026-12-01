@@ -2,6 +2,7 @@
 """强化学习算法抽象基类：网络、智能体与梯度计算器接口。
 """
 import numpy as np
+import torch
 import torch.nn as nn
 from typing import Dict, List
 
@@ -44,6 +45,35 @@ class AlgoBaseNet(nn.Module):
 
     def __init__(self):
         super(AlgoBaseNet, self).__init__()
+        self._optimizer = None
+
+    def configure_optimizer(self, learning_rate: float) -> None:
+        """Create the persistent optimizer after a subclass defines its parameters."""
+        self._optimizer = torch.optim.Adam(self.parameters(), lr=learning_rate)
+
+    def apply_gradients(self, grads_buffer: List) -> None:
+        """Validate and apply a complete gradient payload on the model device."""
+        if self._optimizer is None:
+            raise RuntimeError("Optimizer has not been configured")
+
+        parameters = list(self.parameters())
+        if len(grads_buffer) != len(parameters):
+            raise ValueError(
+                f"Gradient count mismatch: expected {len(parameters)}, got {len(grads_buffer)}"
+            )
+
+        self._optimizer.zero_grad()
+        for index, (param, grad) in enumerate(zip(parameters, grads_buffer)):
+            if grad is None:
+                raise ValueError(f"Gradient {index} is None")
+            tensor = torch.as_tensor(grad, dtype=param.dtype, device=param.device)
+            if tensor.shape != param.shape:
+                raise ValueError(
+                    f"Gradient {index} shape mismatch: expected {tuple(param.shape)}, "
+                    f"got {tuple(tensor.shape)}"
+                )
+            param.grad = tensor
+        self._optimizer.step()
 
     def forward(self, states):
         """前向计算（由子类实现）。
@@ -96,6 +126,18 @@ class AlgoBaseAgent:
             NotImplementedError: 基类未实现。
         """
         raise NotImplementedError
+
+    def close(self):
+        """Release environment resources; subclasses may override."""
+        envs = getattr(self, 'envs', None)
+        if isinstance(envs, list):
+            for env in envs:
+                env.close()
+        elif envs is not None:
+            envs.close()
+        env = getattr(self, 'env', None)
+        if env is not None:
+            env.close()
 
 
 class AlgoBaseCalculate:

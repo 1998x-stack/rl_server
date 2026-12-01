@@ -111,3 +111,20 @@ class TestGradsAggregatorInit:
             )
             assert agg.current_train_version == 0
             assert agg.env_name == 'DQNGymClassic'
+
+    def test_checkpoint_version_is_normalized_to_int(self):
+        from unittest.mock import patch
+        from rl_server.workers.grads_aggregator import GradsAggregator
+
+        redis_config = {'ip': 'localhost', 'port': 6379, 'db': 0, 'pw': ''}
+        with patch('rl_server.workers.grads_aggregator.RedisCache') as redis, \
+             patch('rl_server.workers.grads_aggregator.load_model', return_value='7'):
+            redis.return_value = MagicMock()
+            aggregator = GradsAggregator(
+                env_name='DQNGymClassic',
+                model_prefix='test',
+                grads_redis_config=redis_config,
+                model_redis_config=redis_config,
+            )
+
+        assert aggregator.current_train_version == 7

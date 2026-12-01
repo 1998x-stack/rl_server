@@ -227,10 +227,9 @@ class TestTD3Smoke:
         net = self._make_net()
         states = torch.randn(3, self._obs_dim())
         actions = torch.randn(3, self._act_dim())
-        next_states = torch.randn(3, self._obs_dim())
-        q_vals, ref_q_vals = net.get_q_values(states, actions, next_states)
-        assert q_vals.shape == (3, 1)
-        assert ref_q_vals.shape == (3, 1)
+        q1, q2 = net.get_q_values(states, actions)
+        assert q1.shape == (3, 1)
+        assert q2.shape == (3, 1)
 
     def test_get_mu_q_values(self):
         net = self._make_net()

@@ -57,7 +57,13 @@ class MaskedCategorical(Categorical):
             action_masks = masks
 
         self.device = self._detect_device(device, logits, probs, action_masks)
-        self.action_masks = self._process_masks(action_masks)
+        base_tensor = logits if logits is not None else probs
+        if action_masks is None and base_tensor is not None:
+            self.action_masks = torch.ones_like(
+                base_tensor, dtype=torch.bool, device=self.device
+            )
+        else:
+            self.action_masks = self._process_masks(action_masks)
         self._validate_input_shapes(logits, probs, self.action_masks)
         masked_logits = self._apply_action_masks(logits, probs)
         super().__init__(logits=masked_logits, probs=None, validate_args=validate_args)
@@ -152,7 +158,7 @@ class MicroRTSNet(AlgoBaseNet):
         self.actor_attack = layer_init(nn.Linear(256, 49), std=0.01)
 
         self.critic = layer_init(nn.Linear(256, 1), std=1)
-        self.train_optim = torch.optim.Adam(params=self.parameters(), lr=TRAIN_CONFIG['LEARNING_RATE'])
+        self.configure_optimizer(TRAIN_CONFIG['LEARNING_RATE'])
 
     def forward(self, x: torch.Tensor):
         x = x.permute((0, 3, 1, 2))
@@ -169,10 +175,7 @@ class MicroRTSNet(AlgoBaseNet):
         ], self.critic(obs)
 
     def update_state(self, version, grads_buffer):
-        self.train_optim.zero_grad()
-        for param, grad in zip(self.parameters(), grads_buffer):
-            param.grad = torch.FloatTensor(grad)
-        self.train_optim.step()
+        self.apply_gradients(grads_buffer)
 
 
 class MicroRTSAgent(AlgoBaseAgent):
@@ -319,7 +322,7 @@ class MicroRTSCalculate(AlgoBaseCalculate):
     def __init__(self, SHARE_MODEL):
         self.train_config = TRAIN_CONFIG
         self.model_config = MODEL_CONFIG
-        self.device = self.model_config['DEVICE']
+        self.device = next(SHARE_MODEL.parameters()).device
         self.num_reuse = self.train_config['SAMPLE_REUSE']
         self.batch_size = self.train_config['BATCH_SIZE']
         self.dispatch_size = self.train_config['DISPATCH_SIZE']
@@ -362,8 +365,8 @@ class MicroRTSCalculate(AlgoBaseCalculate):
         new_log_prob, entropy, new_values = self.get_prob_entropy_value(b_states, actions=b_actions.T, masks=b_masks)
         with torch.no_grad():
             last_gae_lam = 0
-            b_advantages = torch.zeros((len_samples,)).to(device=self.device)
-            b_returns = torch.zeros((len_samples,)).to(device=self.device)
+            b_advantages = torch.zeros((len_samples - 1,), device=self.device)
+            b_returns = torch.zeros((len_samples - 1,), device=self.device)
             for t in reversed(range(len_samples - 1)):
                 next_non_terminal = 1.0 - dones[t]
                 delta = rewards[t] + gamma * new_values[t + 1] * next_non_terminal - new_values[t]
@@ -371,13 +374,19 @@ class MicroRTSCalculate(AlgoBaseCalculate):
                 b_returns[t] = b_advantages[t] + new_values[t]
 
         b_advantages = b_advantages.reshape(-1, 1)
-        new_log_prob = new_log_prob.to(self.model_config['DEVICE'])
-        entropy = entropy.to(self.model_config['DEVICE'])
-        ratio1 = (new_log_prob - b_log_probs).exp()
-        ratio2 = (new_log_prob.sum(1) - b_log_probs.sum(1)).exp().reshape(-1, 1).expand_as(ratio1)
-        ratio3 = (ratio1 + ratio2) / 2
+        b_advantages = (
+            b_advantages - b_advantages.mean()
+        ) / (b_advantages.std(unbiased=False) + 1e-8)
+        new_log_prob = new_log_prob[:-1]
+        b_log_probs = b_log_probs[:-1]
+        entropy = entropy[:-1]
+        new_values = new_values[:-1]
+        ratio2 = (
+            new_log_prob.sum(dim=-1, keepdim=True)
+            - b_log_probs.sum(dim=-1, keepdim=True)
+        ).exp()
 
-        pg_loss3 = self.get_pg_loss(ratio3, b_advantages)
+        pg_loss3 = self.get_pg_loss(ratio2, b_advantages)
 
         pg_loss = -pg_loss3.mean()
         entropy_loss = -entropy.mean()
@@ -418,9 +427,5 @@ class MicroRTSCalculate(AlgoBaseCalculate):
 
     def get_pg_loss(self, ratio, advantage):
         clip_coef = self.train_config['CLIP_COEF']
-        max_clip_coef = self.train_config['MAX_CLIP_COEF']
         clip_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
-
-        min_loss_policy = torch.min(ratio * advantage, clip_ratio * advantage)
-        max_loss_policy = torch.max(min_loss_policy, max_clip_coef * advantage)
-        return torch.where(advantage >= 0, min_loss_policy, max_loss_policy)
+        return torch.min(ratio * advantage, clip_ratio * advantage)

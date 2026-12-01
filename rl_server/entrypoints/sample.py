@@ -1,14 +1,24 @@
 # -*- coding: utf-8 -*-
 """独立采样进程入口：通过 Redis 同步模型并上推经验批次。"""
-import os
 import argparse
 import time
 
 from rl_server.utils.logging import Log
 from rl_server.utils.process import setup_seed, setup_signal_handlers, should_exit
 from rl_server.config.loader import load_config
-from rl_server.algorithms import create_net, create_agent
+from rl_server.config.paths import default_config_path
+from rl_server.config.schema import validate_config
+from rl_server.config.redis import redis_connection_config
+from rl_server.algorithms import (
+    create_net,
+    create_agent,
+    default_registry,
+    set_context_from_config,
+)
+from rl_server.plugins import bootstrap_plugins
 from rl_server.transport.redis_cache import RedisCache
+from rl_server.transport.adapters import RedisControlStore, RedisExperienceQueue, RedisModelStore
+from rl_server.core.model_sync import ModelSynchronizer
 
 
 def parse_args():
@@ -34,37 +44,31 @@ def main():
     setup_seed()
     setup_signal_handlers()
 
-    config_path = args.config or os.path.join(
-        os.path.abspath(os.path.dirname(__file__)), '..', '..', 'config', 'default.yaml'
-    )
+    config_path = args.config or default_config_path()
     config = load_config(config_path, args.override)
+    validate_config(config, mode='sampler')
 
     sample_log = Log("sample_main")
+    bootstrap_plugins(config, default_registry, sample_log)
 
     env_name = args.env_name or config.get('training', {}).get('env_name', 'DQNGymClassic')
+    set_context_from_config(env_name, config)
     sample_log.log_info(f"Sampler starting for env: {env_name}")
 
-    redis_cfg = config.get('redis', {})
-    model_redis_config = {
-        'ip': redis_cfg.get('model', {}).get('host', 'localhost'),
-        'port': str(redis_cfg.get('model', {}).get('port', 6379)),
-        'db': str(redis_cfg.get('model', {}).get('db', 0)),
-        'pw': redis_cfg.get('model', {}).get('password', ''),
-    }
-    exps_redis_config = {
-        'ip': redis_cfg.get('exps', {}).get('host', 'localhost'),
-        'port': str(redis_cfg.get('exps', {}).get('port', 6379)),
-        'db': str(redis_cfg.get('exps', {}).get('db', 1)),
-        'pw': redis_cfg.get('exps', {}).get('password', ''),
-    }
+    model_redis_config = redis_connection_config(config, 'model')
+    exps_redis_config = redis_connection_config(config, 'exps')
 
     sample_net = create_net(env_name)
     sample_agent = create_agent(env_name, sample_net)
 
     model_redis = RedisCache(sample_log, model_redis_config)
     exps_redis = RedisCache(sample_log, exps_redis_config)
+    models = RedisModelStore(model_redis)
+    control = RedisControlStore(model_redis)
+    experiences = RedisExperienceQueue(exps_redis)
 
     model_dict = {'TRAIN_VERSION': 0}
+    model_sync = ModelSynchronizer(models, sample_net)
 
     sample_log.log_info("Sampler running")
 
@@ -74,25 +78,25 @@ def main():
                 sample_log.log_info("Sampler shutting down")
                 break
 
-            exit_flag = model_redis.get_exit_flag()
-            if exit_flag and int(exit_flag) == 1:
+            if control.shutdown_requested():
                 sample_log.log_info("Exit flag received from Redis")
                 break
 
-            version = model_redis.get_train_version()
-            if version is not None and version != model_dict['TRAIN_VERSION']:
-                model_redis.get_train_model(sample_net)
-                model_dict['TRAIN_VERSION'] = version
+            if not model_sync.sync():
+                time.sleep(0.2)
+                continue
+            model_dict['TRAIN_VERSION'] = model_sync.version
 
             exps_list = sample_agent.sample_multi_envs(model_dict)
             if exps_list is not None:
                 for exps in exps_list:
-                    exps_redis.push_exps(exps, model_dict['TRAIN_VERSION'])
+                    experiences.put(exps, model_dict['TRAIN_VERSION'])
 
-            time.sleep(0)
+            time.sleep(0.01)
 
         except Exception:
             sample_log.log_exception()
+            time.sleep(0.5)
 
     sample_log.log_info("Sampler exited")
 

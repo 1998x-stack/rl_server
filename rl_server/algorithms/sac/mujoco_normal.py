@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
 from rl_server.core.noisy import NoisyLinear
 from rl_server.core.buffers import Experience, ExperienceBuffer
+from rl_server.core.messages import Transition
 
 TRAIN_ENVS = {
     'Swimmer': SimpleNamespace(**{
@@ -108,6 +109,8 @@ TRAIN_CONFIG = dict()
 TRAIN_CONFIG['GAMMA'] = 0.99
 TRAIN_CONFIG['BATCH_SIZE'] = 256
 TRAIN_CONFIG['LEARNING_RATE'] = 2.5e-4
+TRAIN_CONFIG['ALPHA'] = 0.2
+TRAIN_CONFIG['TAU'] = 0.005
 
 # Model and environment config
 MODEL_CONFIG = dict()
@@ -190,6 +193,7 @@ class MujocoNormalQNet(AlgoBaseNet):
             nn.ReLU(),
             layer_init(nn.Linear(hide_dim, 1))
         )
+        self.configure_optimizer(TRAIN_CONFIG['LEARNING_RATE'])
 
     def get_distributions(self, states):
         mus = self.mu(states)
@@ -202,9 +206,17 @@ class MujocoNormalQNet(AlgoBaseNet):
         return torch.tanh(mus)
 
     def get_sample_data(self, states):
+        actions, _ = self.sample_action_and_log_prob(states)
+        return actions
+
+    def sample_action_and_log_prob(self, states):
+        """Reparameterized squashed action and tanh-corrected joint log-prob."""
         dists = self.get_distributions(states)
-        actions = dists.sample()
-        return torch.tanh(actions)
+        raw_actions = dists.rsample()
+        actions = torch.tanh(raw_actions)
+        log_probs = dists.log_prob(raw_actions)
+        log_probs = log_probs - torch.log(1.0 - actions.pow(2) + 1e-6)
+        return actions, log_probs.sum(dim=-1, keepdim=True)
 
     def get_check_data(self, states):
         dists = self.get_distributions(states)
@@ -218,11 +230,7 @@ class MujocoNormalQNet(AlgoBaseNet):
         return values, log_probs, dists.entropy()
 
     def update_state(self, version, grads_buffer):
-        train_optim = torch.optim.Adam(params=self.parameters(), lr=TRAIN_CONFIG['LEARNING_RATE'])
-        train_optim.zero_grad()
-        for param, grad in zip(self.parameters(), grads_buffer):
-            param.grad = torch.FloatTensor(grad)
-        train_optim.step()
+        self.apply_gradients(grads_buffer)
 
         if TRAIN_ENVS[current_env_name].USE_NOISE:
             for noise_layer in self.alpha_noisy_layers:
@@ -252,7 +260,7 @@ class MujocoNormalQAgent(AlgoBaseAgent):
         super(MujocoNormalQAgent, self).__init__()
         self.model_config = MODEL_CONFIG
         self.sample_net = sample_net
-        self.device = MODEL_CONFIG['DEVICE']
+        self.device = next(sample_net.parameters()).device
         self.num_steps = MODEL_CONFIG['NUM_STEPS']
         self.num_envs = MODEL_CONFIG['NUM_ENVS']
 
@@ -272,12 +280,21 @@ class MujocoNormalQAgent(AlgoBaseAgent):
         for _ in range(self.num_steps):
             actions = self._get_sample_actions(self.states)
             for i in range(self.num_envs):
-                next_state_n, reward_n, done_n, truncated, _ = self.envs[i].step(actions[i])
-                if done_n:
-                    next_state_n = self.envs[i].reset()[0]
-
-                exps[i].append([self.states[i], actions[i], reward_n, done_n, model_dict['TRAIN_VERSION']])
-                self.states[i] = next_state_n
+                next_state_n, reward_n, terminated, truncated, _ = self.envs[i].step(actions[i])
+                exps[i].append(Transition(
+                    state=self.states[i],
+                    action=actions[i],
+                    reward=reward_n,
+                    terminated=terminated,
+                    truncated=truncated,
+                    next_state=next_state_n,
+                    model_version=model_dict['TRAIN_VERSION'],
+                ))
+                self.states[i] = (
+                    self.envs[i].reset()[0]
+                    if terminated or truncated
+                    else next_state_n
+                )
 
         return exps
 
@@ -293,7 +310,7 @@ class MujocoNormalQAgent(AlgoBaseAgent):
         while True:
             mu, entropy = self._get_single_action(self.states)
             next_state_n, reward_n, is_done, truncated, _ = self.envs.step(mu)
-            if is_done:
+            if is_done or truncated:
                 next_state_n = self.envs.reset()[0]
             self.states = next_state_n
             rewards.append(reward_n)
@@ -301,7 +318,7 @@ class MujocoNormalQAgent(AlgoBaseAgent):
             entropys.append(entropy)
 
             steps += 1
-            if is_done:
+            if is_done or truncated:
                 break
 
         step_record_dict['sum_rewards'] = np.sum(rewards)
@@ -312,13 +329,13 @@ class MujocoNormalQAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        states_v = torch.Tensor(np.array(states))
+        states_v = torch.as_tensor(np.array(states), dtype=torch.float32, device=self.device)
         actions = self.sample_net.get_sample_data(states_v)
         return actions.cpu().numpy()
 
     @torch.no_grad()
     def _get_single_action(self, state):
-        state_v = torch.Tensor(np.array(state))
+        state_v = torch.as_tensor(np.array(state), dtype=torch.float32, device=self.device)
         mu, entropy = self.sample_net.get_check_data(state_v)
         return mu.cpu().numpy(), entropy.cpu().numpy()
 
@@ -326,6 +343,22 @@ class MujocoNormalQAgent(AlgoBaseAgent):
 # Replay buffer config
 MAX_BUFFER_SIZE = 100000
 REPEAT_TIME = 1
+
+
+def compute_sac_target(
+    rewards,
+    dones,
+    next_q,
+    gamma,
+    next_log_prob=None,
+    alpha=0.0,
+):
+    """Compute a terminal-aware one-step SAC target."""
+    not_done = (~dones).to(dtype=next_q.dtype).unsqueeze(1)
+    entropy_adjusted_q = next_q
+    if next_log_prob is not None:
+        entropy_adjusted_q = next_q - alpha * next_log_prob
+    return rewards.unsqueeze(1) + gamma * not_done * entropy_adjusted_q
 
 
 class MujocoNormalQCalculate(AlgoBaseCalculate):
@@ -336,8 +369,10 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
         self.train_config = TRAIN_CONFIG
         self.model_config = MODEL_CONFIG
         self.share_model = SHARE_MODEL
-        self.device = self.model_config['DEVICE']
+        self.device = next(SHARE_MODEL.parameters()).device
         self.calculate_net = MujocoNormalQNet()
+        self.target_net = MujocoNormalQNet().to(self.device)
+        self._target_initialized = False
 
         self.batch_size = TRAIN_CONFIG['BATCH_SIZE']
         self.exps_buffer = ExperienceBuffer(capacity=MAX_BUFFER_SIZE)
@@ -346,20 +381,26 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
 
         gamma = self.train_config['GAMMA']
 
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples])
+        if not all(isinstance(sample, Transition) for sample in samples):
+            raise TypeError("SAC samples must be rl_server.core.messages.Transition instances")
 
-        for state, action, reward, done, next_state in zip(s_states[:-1], s_actions[:-1], s_rewards[:-1], s_dones[:-1], s_states[1:]):
-            exp = Experience(state, action, reward, done, next_state)
-            self.exps_buffer.append(exp)
+        for sample in samples:
+            self.exps_buffer.append(Experience(
+                sample.state,
+                sample.action,
+                sample.reward,
+                sample.bootstrap_terminal,
+                sample.next_state,
+            ))
 
         if len(self.exps_buffer) < self.batch_size:
             raise ValueError("exps is not Enough")
 
         self.calculate_net.load_state_dict(self.share_model.state_dict())
         self.calculate_net.to(self.device)
+        if not self._target_initialized:
+            self.target_net.load_state_dict(self.calculate_net.state_dict())
+            self._target_initialized = True
         train_version = model_dict['TRAIN_VERSION']
 
         self.calculate_net.zero_grad()
@@ -371,23 +412,60 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
             t_actions = torch.Tensor(actions).to(self.device)
             t_rewards = torch.Tensor(rewards).to(self.device)
             t_next_states = torch.Tensor(next_states).to(self.device)
+            t_dones = torch.as_tensor(dones, dtype=torch.bool, device=self.device)
 
             # Q loss
             q1_values, q2_values = self.calculate_net.get_q_values(t_states, t_actions)
 
             with torch.no_grad():
-                next_actions = self.calculate_net.get_sample_data(t_next_states)
-                next_q1, next_q2 = self.calculate_net.get_q_values(t_next_states, next_actions)
+                next_actions, next_log_prob = self.target_net.sample_action_and_log_prob(
+                    t_next_states
+                )
+                next_q1, next_q2 = self.target_net.get_q_values(t_next_states, next_actions)
                 next_q = torch.min(next_q1, next_q2)
-                target_q = t_rewards.unsqueeze(1) + gamma * next_q
+                target_q = compute_sac_target(
+                    t_rewards,
+                    t_dones,
+                    next_q,
+                    gamma,
+                    next_log_prob,
+                    self.train_config['ALPHA'],
+                )
 
             q_loss = (F.mse_loss(q1_values, target_q) + F.mse_loss(q2_values, target_q)) / REPEAT_TIME
             q_loss.backward()
+
+            q_parameters = [
+                *self.calculate_net.q1_value.parameters(),
+                *self.calculate_net.q2_value.parameters(),
+            ]
+            for parameter in q_parameters:
+                parameter.requires_grad_(False)
+            policy_actions, log_prob = self.calculate_net.sample_action_and_log_prob(
+                t_states
+            )
+            policy_q1, policy_q2 = self.calculate_net.get_q_values(
+                t_states, policy_actions
+            )
+            actor_loss = (
+                self.train_config['ALPHA'] * log_prob
+                - torch.min(policy_q1, policy_q2)
+            ).mean() / REPEAT_TIME
+            actor_loss.backward()
+            for parameter in q_parameters:
+                parameter.requires_grad_(True)
 
         grads = [
             param.grad.data.cpu().numpy()
             if param.grad is not None else None
             for param in self.calculate_net.parameters()
         ]
+
+        tau = self.train_config['TAU']
+        with torch.no_grad():
+            for target, source in zip(
+                self.target_net.parameters(), self.calculate_net.parameters()
+            ):
+                target.data.lerp_(source.data, tau)
 
         return [grads], train_version

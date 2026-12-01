@@ -1,126 +1,132 @@
 # -*- coding: utf-8 -*-
-"""算法注册表与工厂：按 ``env_name`` 惰性加载并构造网络、智能体、梯度计算器。"""
-import torch
-from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate
+"""Compatibility facade over the instance-based algorithm factory."""
+from dataclasses import replace
 
-# 环境名 -> (网络类, 智能体类, 计算器类)
-_REGISTRY = {}
+import torch
+
+from rl_server.algorithms.builtin import BUILTIN_ALGORITHMS, load_builtin_spec
+from rl_server.contracts.algorithm import AlgorithmContext, AlgorithmSpec
+from rl_server.core.base import AlgoBaseAgent, AlgoBaseCalculate, AlgoBaseNet
+from rl_server.factories.algorithm import AlgorithmFactory, AlgorithmRegistry
+
+
+default_registry = AlgorithmRegistry()
+for _name in BUILTIN_ALGORITHMS:
+    default_registry.register_loader(
+        _name,
+        lambda name=_name: load_builtin_spec(name),
+    )
+
+default_factory = AlgorithmFactory(default_registry)
+_CONTEXTS: dict[str, AlgorithmContext] = {}
+
+# Backward-compatible private alias. It behaves as a mutable mapping but now
+# resolves to AlgorithmSpec objects rather than class tuples.
+_REGISTRY = default_registry
 
 
 def register(env_name, net_cls, agent_cls, calculate_cls):
-    """将一组实现类注册到全局表。
+    """Register legacy classes as an AlgorithmSpec on the default registry."""
+    spec = AlgorithmSpec(
+        name=env_name,
+        create_net=lambda context: net_cls(),
+        create_agent=lambda context, net, is_checker: agent_cls(net, is_checker),
+        create_learner=lambda context, net: calculate_cls(net),
+        source='legacy-register',
+    )
+    default_registry.register(spec)
 
-    Args:
-        env_name: 配置中使用的环境/算法标识字符串。
-        net_cls: 继承 ``AlgoBaseNet`` 的网络类。
-        agent_cls: 继承 ``AlgoBaseAgent`` 的智能体类。
-        calculate_cls: 继承 ``AlgoBaseCalculate`` 的梯度计算器类。
-    """
-    _REGISTRY[env_name] = (net_cls, agent_cls, calculate_cls)
+
+def register_spec(spec: AlgorithmSpec, *, replace_existing: bool = False) -> None:
+    """Register a first-class algorithm spec on the default registry."""
+    default_registry.register(spec, replace=replace_existing)
 
 
 def set_device(env_name: str, device):
-    """在构造网络前覆盖 ``MODEL_CONFIG['DEVICE']``，支持 CPU/GPU 切换。
+    """Set the construction device in this algorithm's explicit context."""
+    try:
+        default_registry.resolve(env_name)
+    except KeyError as exc:
+        raise ValueError(f"Unknown algorithm: {env_name}") from exc
+    resolved = torch.device(device) if isinstance(device, str) else device
+    current = _CONTEXTS.get(env_name, AlgorithmContext())
+    _CONTEXTS[env_name] = replace(current, device=resolved)
 
-    必须在 ``create_net`` 之前调用，因为网络 ``__init__`` 时会将参数放到
-    ``MODEL_CONFIG['DEVICE']`` 上。
 
-    Args:
-        env_name: 注册表中的环境名。
-        device: ``torch.device`` 或字符串（如 ``"cuda:2"``、``"cpu"``）。
-    """
-    if env_name not in _REGISTRY:
-        _lazy_load(env_name)
-    net_cls, _, _ = _REGISTRY[env_name]
-    mod = __import__(net_cls.__module__, fromlist=['MODEL_CONFIG_DEVICE'])
-    mod.MODEL_CONFIG_DEVICE = torch.device(device) if isinstance(device, str) else device
+def set_context(env_name: str, context: AlgorithmContext) -> None:
+    """Set all explicit construction inputs for a compatibility-facade name."""
+    if not isinstance(context, AlgorithmContext):
+        raise TypeError('context must be an AlgorithmContext')
+    try:
+        default_registry.resolve(env_name)
+    except KeyError as exc:
+        raise ValueError(f"Unknown algorithm: {env_name}") from exc
+    _CONTEXTS[env_name] = context
+
+
+def set_context_from_config(env_name: str, config: dict) -> None:
+    """Expose runtime configuration to built-in and plugin factories."""
+    training = config.get('training', {})
+    set_context(
+        env_name,
+        AlgorithmContext(
+            config=config,
+            environment=config.get('environment', {}),
+            device=torch.device(training.get('device', 'cpu')),
+            seed=int(training.get('seed', 1970010101)),
+        ),
+    )
 
 
 def create_net(env_name: str) -> AlgoBaseNet:
-    """构造未训练的网络实例（惰性加载对应子模块）。
-
-    Args:
-        env_name: 如 ``DQNGymClassic``、``MujocoNormal`` 等。
-
-    Returns:
-        ``AlgoBaseNet`` 子类实例。
-
-    Raises:
-        ValueError: 未知环境名或子模块导入失败。
-    """
-    if env_name not in _REGISTRY:
-        _lazy_load(env_name)
-    net_cls, _, _ = _REGISTRY[env_name]
-    return net_cls()
+    """Create a network through the default AlgorithmFactory."""
+    return default_factory.create_net(env_name, _CONTEXTS.get(env_name))
 
 
-def create_agent(env_name: str, net: AlgoBaseNet, is_checker: bool = False) -> AlgoBaseAgent:
-    """构造智能体，可选评估模式。
-
-    Args:
-        env_name: 注册表中的环境名。
-        net: 已创建的网络实例。
-        is_checker: 为 ``True`` 时使用检查/评估路径（若算法区分）。
-
-    Returns:
-        ``AlgoBaseAgent`` 子类实例。
-    """
-    if env_name not in _REGISTRY:
-        _lazy_load(env_name)
-    _, agent_cls, _ = _REGISTRY[env_name]
-    return agent_cls(net, is_checker)
+def create_agent(
+    env_name: str,
+    net: AlgoBaseNet,
+    is_checker: bool = False,
+) -> AlgoBaseAgent:
+    """Create an agent through the default AlgorithmFactory."""
+    return default_factory.create_agent(
+        env_name,
+        net,
+        is_checker,
+        _CONTEXTS.get(env_name),
+    )
 
 
 def create_calculate(env_name: str, net: AlgoBaseNet) -> AlgoBaseCalculate:
-    """构造梯度计算器，供 Trainer 进程使用。
-
-    Args:
-        env_name: 注册表中的环境名。
-        net: 共享的策略/价值网络。
-
-    Returns:
-        ``AlgoBaseCalculate`` 子类实例。
-    """
-    if env_name not in _REGISTRY:
-        _lazy_load(env_name)
-    _, _, calc_cls = _REGISTRY[env_name]
-    return calc_cls(net)
+    """Create a learner through the default AlgorithmFactory."""
+    return default_factory.create_learner(
+        env_name,
+        net,
+        _CONTEXTS.get(env_name),
+    )
 
 
 def _lazy_load(env_name: str):
-    """按需导入算法子包并填充 ``_REGISTRY``，避免启动时加载全部依赖。
-
-    Args:
-        env_name: 环境名。
-
-    Raises:
-        ValueError: 未知 ``env_name`` 或 ``ImportError`` 包装后抛出。
-    """
+    """Compatibility hook: resolve one declarative lazy provider."""
     try:
-        if env_name == 'DQNGymClassic':
-            from rl_server.algorithms.dqn.network import DQNGymClassicNet
-            from rl_server.algorithms.dqn.agent import DQNGymClassicAgent
-            from rl_server.algorithms.dqn.calculator import DQNGymClassicCalculate
-            register(env_name, DQNGymClassicNet, DQNGymClassicAgent, DQNGymClassicCalculate)
-        elif env_name == 'DQNAtari':
-            from rl_server.algorithms.dqn.atari import AtariDQNNet, AtariDQNAgent, AtariDQNCalculate
-            register(env_name, AtariDQNNet, AtariDQNAgent, AtariDQNCalculate)
-        elif env_name == 'MujocoNormal':
-            from rl_server.algorithms.ppo.mujoco_normal import MujocoNormalNet, MujocoNormalAgent, MujocoNormalCalculate
-            register(env_name, MujocoNormalNet, MujocoNormalAgent, MujocoNormalCalculate)
-        elif env_name == 'MicroRTS':
-            from rl_server.algorithms.ppo.microrts import MicroRTSNet, MicroRTSAgent, MicroRTSCalculate
-            register(env_name, MicroRTSNet, MicroRTSAgent, MicroRTSCalculate)
-        elif env_name == 'MujocoBeta':
-            from rl_server.algorithms.ppo.mujoco_beta import MujocoBetaNet, MujocoBetaAgent, MujocoBetaCalculate
-            register(env_name, MujocoBetaNet, MujocoBetaAgent, MujocoBetaCalculate)
-        elif env_name == 'SACMujocoNormal':
-            from rl_server.algorithms.sac.mujoco_normal import MujocoNormalQNet, MujocoNormalQAgent, MujocoNormalQCalculate
-            register(env_name, MujocoNormalQNet, MujocoNormalQAgent, MujocoNormalQCalculate)
-        elif env_name == 'TD3MujocoNormal':
-            from rl_server.algorithms.td3.mujoco_normal import MujocoNormalQNet as TD3Net, MujocoNormalQAgent as TD3Agent, MujocoNormalQCalculate as TD3Calculate
-            register(env_name, TD3Net, TD3Agent, TD3Calculate)
-        else:
-            raise ValueError(f"Unknown algorithm: {env_name}")
-    except ImportError as e:
-        raise ValueError(f"Failed to load algorithm {env_name}: {e}")
+        return default_registry.resolve(env_name)
+    except KeyError as exc:
+        raise ValueError(f"Unknown algorithm: {env_name}") from exc
+
+
+__all__ = [
+    'AlgorithmContext',
+    'AlgorithmFactory',
+    'AlgorithmRegistry',
+    'AlgorithmSpec',
+    'create_agent',
+    'create_calculate',
+    'create_net',
+    'default_factory',
+    'default_registry',
+    'register',
+    'register_spec',
+    'set_context',
+    'set_context_from_config',
+    'set_device',
+]

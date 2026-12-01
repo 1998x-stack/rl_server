@@ -100,7 +100,7 @@ REQUIRED_KEYS = {
 
 Raises `ValueError` if a section or required key is missing.
 
-> **Note:** `validate_config()` is not yet wired into any entrypoint. It exists as a utility for future stricter startup validation.
+Every entrypoint invokes `validate_config()` with its runtime mode before constructing networks or service connections. Local mode does not require Redis fields; distributed modes validate only the channels they consume.
 
 ---
 
