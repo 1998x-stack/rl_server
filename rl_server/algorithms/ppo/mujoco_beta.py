@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
 from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
+from rl_server.core.ppo_utils import compute_gae_tensors, parse_transition_samples
 from rl_server.core.noisy import NoisyLinear, GradCoef
 
 TRAIN_ENVS = {
@@ -116,7 +117,7 @@ TRAIN_CONFIG['LEARNING_RATE'] = 2.5e-4
 TRAIN_CONFIG['RATIO_COEF'] = 1
 # Ablation: which ratio/pg_loss variant to use for final policy gradient
 # 'mixed' (default), 'discrete', 'prod', 'avg_discrete_prod'
-TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'mixed'
+TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'prod'
 
 # Model and environment config
 MODEL_CONFIG = dict()
@@ -346,52 +347,45 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
         ent_coef = self.train_config['ENT_COEF']
         ratio_coef = TRAIN_CONFIG['RATIO_COEF']
 
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples])
-        s_log_probs = np.array([s[4] for s in samples])
-
-        t_states = torch.Tensor(s_states).to(self.device)
-        t_actions = torch.Tensor(s_actions).to(self.device)
-        old_log_probs = torch.Tensor(s_log_probs).to(self.device)
+        parsed = parse_transition_samples(samples)
+        t_states = torch.as_tensor(parsed["states"], dtype=torch.float32, device=self.device)
+        t_actions = torch.as_tensor(parsed["actions"], dtype=torch.float32, device=self.device)
+        old_log_probs = torch.as_tensor(parsed["log_probs"], dtype=torch.float32,
+                                        device=self.device)
 
         self.calculate_net.load_state_dict(self.share_model.state_dict())
         t_new_values, t_new_log_probs, t_entropys = self.calculate_net.get_calculate_data(t_states, t_actions)
 
         with torch.no_grad():
-            rewards_t = torch.from_numpy(s_rewards[:-1]).float().to(self.device)
-            dones_t = torch.from_numpy(s_dones[:-1]).to(self.device).bool()
-            values_t = t_new_values[:-1].squeeze(-1)
-            next_values_t = t_new_values[1:].squeeze(-1)
-
-            deltas = rewards_t + gamma * next_values_t - values_t
-            deltas[dones_t] = rewards_t[dones_t] - values_t[dones_t]
-
-            advantages = torch.zeros(len(deltas) + 1, device=self.device)
-            gae = 0.0
-            for t in reversed(range(len(deltas))):
-                gae = deltas[t] + gamma * gae_lambda * (~dones_t[t]).float() * gae
-                advantages[t] = gae
-
-            t_advantages = advantages.unsqueeze(-1)
-            values_full = torch.cat([values_t, torch.zeros(1, device=self.device)])
-            t_returns = (advantages + values_full).unsqueeze(-1)
-
-        t_advantages = t_advantages.reshape(-1, 1).expand_as(t_new_log_probs)
-        t_returns = t_returns.reshape(-1, 1)
-
-        t_new_log_probs = t_new_log_probs.to(self.device)
-        old_log_probs = old_log_probs.to(self.device)
+            rewards_t = torch.as_tensor(parsed["rewards"], dtype=torch.float32,
+                                        device=self.device)
+            terminated_t = torch.as_tensor(parsed["terminated"], dtype=torch.bool,
+                                           device=self.device)
+            truncated_t = torch.as_tensor(parsed["truncated"], dtype=torch.bool,
+                                          device=self.device)
+            has_next_t = torch.as_tensor(parsed["has_next"], dtype=torch.bool,
+                                         device=self.device)
+            next_states_t = torch.as_tensor(parsed["next_states"], dtype=torch.float32,
+                                            device=self.device)
+            values_t = t_new_values.squeeze(-1)
+            next_values_t = self.calculate_net.value(next_states_t).squeeze(-1)
+            next_values_t = torch.where(has_next_t, next_values_t,
+                                        torch.zeros_like(next_values_t))
+            advantages, returns = compute_gae_tensors(
+                rewards_t, values_t, next_values_t, terminated_t, truncated_t,
+                gamma, gae_lambda,
+            )
+            t_advantages = advantages.unsqueeze(-1).expand_as(t_new_log_probs)
+            t_returns = returns.unsqueeze(-1)
 
         # discrete ratio
         ratio1 = torch.exp(t_new_log_probs - old_log_probs)
 
-        # prod ratio
-        ratio2 = ratio1.prod(1, keepdim=True).expand_as(ratio1)
-        ratio2 = GradCoef.apply(ratio2, 1.0 / ratio2.shape[1])
+        # standard joint-action ratio exp(sum logp_new - sum logp_old)
+        joint_ratio = torch.exp(t_new_log_probs.sum(1) - old_log_probs.sum(1))
+        ratio2 = joint_ratio.reshape(-1, 1).expand_as(ratio1)
 
-        # mixed ratio
+        # legacy mixed ablation (non-default)
         ratio3 = (GradCoef.apply(ratio1, ratio_coef) + GradCoef.apply(ratio2, 2.0 - ratio_coef)) / 2
 
         # --- Ablation: pg_loss variants (controlled by TRAIN_CONFIG['PPO_LOSS_TYPE']) ---

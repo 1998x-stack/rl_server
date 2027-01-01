@@ -118,7 +118,7 @@ TRAIN_CONFIG['IS_CLIP_VALUE_LOSS'] = False
 TRAIN_CONFIG['LEARNING_RATE'] = 2.5e-4
 # Ablation: which ratio/pg_loss variant to use for final policy gradient
 # 'mixed' (default), 'discrete', 'prod', 'avg_discrete_prod'
-TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'mixed'
+TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'prod'
 
 # Model and environment config
 MODEL_CONFIG = dict()

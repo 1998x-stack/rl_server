@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
 from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
+from rl_server.core.ppo_utils import compute_gae_tensors, parse_transition_samples
 from rl_server.core.noisy import NoisyLinear
 
 TRAIN_ENVS = {
@@ -120,7 +121,7 @@ TRAIN_CONFIG['LEARNING_RATE'] = 2.5e-4
 # 'discrete': ratio1 = exp(log_prob_new - log_prob_old) per action dim
 # 'prod': ratio2 = exp(sum(log_prob_new) - sum(log_prob_old)) joint product
 # 'avg_discrete_prod': pg_loss4 = (pg_loss1 + pg_loss2) / 2, average of discrete and prod ratios
-TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'mixed'
+TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'prod'
 
 # Model and environment config
 MODEL_CONFIG = dict()
@@ -325,38 +326,35 @@ class MujocoNormalCalculate(AlgoBaseCalculate):
         ent_coef = self.train_config['ENT_COEF']
         vf_coef = self.train_config['VLAUE_COEF']
 
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples])
-        s_log_probs = np.array([s[4] for s in samples])
-
-        t_states = torch.Tensor(s_states).to(self.device)
-        t_actions = torch.Tensor(s_actions).to(self.device)
-        old_log_probs = torch.Tensor(s_log_probs).to(self.device)
+        parsed = parse_transition_samples(samples)
+        t_states = torch.as_tensor(parsed["states"], dtype=torch.float32, device=self.device)
+        t_actions = torch.as_tensor(parsed["actions"], dtype=torch.float32, device=self.device)
+        old_log_probs = torch.as_tensor(parsed["log_probs"], dtype=torch.float32,
+                                        device=self.device)
 
         t_new_values, t_new_log_probs, t_entropys = self.calculate_net.get_calculate_data(t_states, t_actions)
 
         with torch.no_grad():
-            rewards_t = torch.from_numpy(s_rewards[:-1]).float().to(self.device)
-            dones_t = torch.from_numpy(s_dones[:-1]).to(self.device).bool()
-            values_t = t_new_values[:-1].squeeze(-1)
-            next_values_t = t_new_values[1:].squeeze(-1)
-
-            deltas = rewards_t + gamma * next_values_t - values_t
-            deltas[dones_t] = rewards_t[dones_t] - values_t[dones_t]
-
-            advantages = torch.zeros(len(deltas) + 1, device=self.device)
-            gae = 0.0
-            for t in reversed(range(len(deltas))):
-                gae = deltas[t] + gamma * gae_lambda * (~dones_t[t]).float() * gae
-                advantages[t] = gae
-
+            rewards_t = torch.as_tensor(parsed["rewards"], dtype=torch.float32,
+                                        device=self.device)
+            terminated_t = torch.as_tensor(parsed["terminated"], dtype=torch.bool,
+                                           device=self.device)
+            truncated_t = torch.as_tensor(parsed["truncated"], dtype=torch.bool,
+                                          device=self.device)
+            has_next_t = torch.as_tensor(parsed["has_next"], dtype=torch.bool,
+                                         device=self.device)
+            next_states_t = torch.as_tensor(parsed["next_states"], dtype=torch.float32,
+                                            device=self.device)
+            values_t = t_new_values.squeeze(-1)
+            next_values_t = self.calculate_net.value(next_states_t).squeeze(-1)
+            next_values_t = torch.where(has_next_t, next_values_t,
+                                        torch.zeros_like(next_values_t))
+            advantages, returns = compute_gae_tensors(
+                rewards_t, values_t, next_values_t, terminated_t, truncated_t,
+                gamma, gae_lambda,
+            )
             t_advantages = advantages.unsqueeze(-1)
-            values_full = torch.cat([values_t, torch.zeros(1, device=self.device)])
-            t_returns = (advantages + values_full).unsqueeze(-1)
-
-        t_advantages = t_advantages.reshape(-1, 1)
+            t_returns = returns.unsqueeze(-1)
 
         t_new_log_probs = t_new_log_probs.to(self.device)
         old_log_probs = old_log_probs.to(self.device)
@@ -397,7 +395,7 @@ class MujocoNormalCalculate(AlgoBaseCalculate):
 
         # Compute gradient norm for monitoring
         total_norm = 0.0
-        for p in self.calculate_net.parameters():
+        for p in trainable_parameters(self.calculate_net):
             if p.grad is not None:
                 param_norm = p.grad.data.norm(2)
                 total_norm += param_norm.item() ** 2
@@ -406,7 +404,7 @@ class MujocoNormalCalculate(AlgoBaseCalculate):
         grads = [
             param.grad.data.cpu().numpy()
             if param.grad is not None else None
-            for param in self.calculate_net.parameters()
+            for param in trainable_parameters(self.calculate_net)
         ]
 
         # Write training metrics for TensorBoard logging

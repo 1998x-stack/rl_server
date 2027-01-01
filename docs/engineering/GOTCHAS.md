@@ -67,3 +67,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_microrts.py` (all-masked/partial entropy, fallback argmax, no-mask, agent base init).
 - Applicability: every masked Categorical/multi-lane policy (MicroRTS and future action-mask envs).
 - Reusable principle: when a fallback transforms inputs, all queries on the distribution must observe the transformed   distribution; never recompute a different one in a secondary method.
+
+### GOTCHA-005 — PPO must process all T transitions and use the joint-action ratio
+- ID / SHA / Issues: GOTCHA-005 / baseline `c6ce484` / R2-010, R2-020
+- Invariant: continuous-action PPO ratio is `exp(sum_d logp_new - sum_d logp_old)`; GAE includes transition `T-1`, bootstraps truncation from the explicit final observation, and zeroes bootstrap on termination while severing GAE at episode boundaries.
+- Reproduction: `tests/unit/test_golden_ppo.py` failed 4/4 on baseline: default `PPO_LOSS_TYPE` was `mixed` (per-dim/joint average); critic returns for `[1,100]` rewards were `[0,2]` (final reward dropped, truncation bootstrap from next episode row). The archive torch probe also captured `F.mse_loss` second arg (`t_new_values`) instead of first arg (`t_returns`), hiding the exact return value; independent test captured the correct argument.
+- Root cause: GAE loop ranged over `len(deltas)=T-1`; advantages/returns allocated length `T` left last slot zero; sample format had no explicit `terminated/truncated/next_observation`, so truncation could not bootstrap from the true final observation; default objective used the nonstandard mixed ratio.
+- Rejected hypotheses: value-network target computation error (values matched `V(s)=s[0]` once captured correctly); gamma/lambda sign error (hand-computed equation verified).
+- Fix: added `rl_server/core/ppo_utils.py` with explicit transition parsing and all-transition GAE; updated Normal/Beta calculators to use it; default `PPO_LOSS_TYPE='prod'` (joint ratio) while keeping `mixed` as an explicit nonstandard ablation; Normal grads/metrics use `trainable_parameters`.
+- Regression test: `tests/unit/test_golden_ppo.py` (joint ratio golden + truncation/termination GAE golden for Normal and Beta) and existing PPO tests.
+- Applicability: PPO Normal/Beta/TD3 legacy hybrid; any rollout where final reward or truncation matters.
+- Reusable principle: never allocate `T` and loop over `T-1`; propagate boundary metadata explicitly and verify with hand-computed last-step cases. A probe that captures the wrong argument of a symmetric loss can hide the defect—test equations, not implementation internals.
