@@ -94,3 +94,40 @@ device; shared-host admission rule forbids uncertain ownership).
   INCONCLUSIVE and no superiority claim over historical results is made.
 - Tuning/final separation: E2 is diagnostic only; E3 thresholds above are fixed
   before E3 execution and will not be tuned after observing E3 outcomes.
+
+## E3 Swimmer result (executed 2027-01-01T16:47Z, source HEAD `0490c38` + tooling)
+
+Preregistered E3 completed for seeds 101/202/303, 30 updates / 60,000 env
+steps each, all finite and clean (`runs/mujoco/mujoco_E3_Swimmer_seed*/result.json`).
+Per-seed evaluation means (5 independent eval episodes each):
+
+| Seed | Pre | Post | Random | Post - Pre | Post - Random |
+| --- | --- | --- | --- | --- | --- |
+| 101 | -18.65 | -17.46 | 2.74 | +1.20 | -20.19 |
+| 202 | -15.93 | -30.00 | 2.74 | -14.07 | -32.74 |
+| 303 | +14.18 | +6.25 | 2.74 | -7.93 | +3.51 |
+
+Threshold (mean post > mean random + 10, mean paired post-pre > 10, >=2/3 seeds
+improve) **FAILED**: learning claim for PPO Normal defaults at 60k Swimmer
+steps is **INCONCLUSIVE/negative**. No config was tuned after seeing these
+results. E2 diagnostic (10k) also showed post-pre -19.68 mean.
+
+## Preregistration E3b (2027-01-01T16:52Z, base source HEAD `0490c38`)
+
+Separately preregistered before execution, motivated by the E3 negative result
+and the supported-environment requirement (not by tuning E3 thresholds):
+
+- Environment: `InvertedPendulum-v4` (exact ID; Gymnasium 1.3.0 / MuJoCo 3.10.0,
+  CPU only), `RL_MUJOCO_ENV=InvertedPendulum`.
+- Algorithm/config: PPO Normal (`ppo_normal`), defaults unchanged
+  (`lr=2.5e-4`, `gamma=0.99`, `lambda=0.95`, `clip=0.2`, `max_clip=2`,
+  `ent_coef=0.2`, `value_coef=4`, `PPO_LOSS_TYPE=prod`, hidden 64);
+  8 envs x 250 steps/update.
+- Seeds: dev seeds 101/202/303; 60,000 env steps/seed (30 updates).
+- Evaluation: 5 independent episodes/seed, seeds 9001..9005, max 1000 steps,
+  deterministic clipped action; random baseline same protocol.
+- Promotion criterion (same as E3): all finite; mean post > mean random + 10.0
+  AND mean paired post-pre > 10.0 AND >=2/3 seeds improve; otherwise
+  INCONCLUSIVE, no promotion.
+- Historical comparison: still NOT_RUN/INCONCLUSIVE (no matched historical run
+  in archive). E4 requires a separate preregistration and >=5 final seeds.
