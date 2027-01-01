@@ -131,3 +131,35 @@ and the supported-environment requirement (not by tuning E3 thresholds):
   INCONCLUSIVE, no promotion.
 - Historical comparison: still NOT_RUN/INCONCLUSIVE (no matched historical run
   in archive). E4 requires a separate preregistration and >=5 final seeds.
+
+## E3b InvertedPendulum result (executed 2027-01-01T16:53Z)
+
+All 3 dev seeds completed 30 updates / 60,000 steps with finite checks passing
+(`runs/mujoco/mujoco_E3b_InvertedPendulum_seed*/result.json`):
+
+| Dev seed | Pre | Post | Random | Post-Pre | Post-Random |
+| --- | --- | --- | --- | --- | --- |
+| 101 | 15.8 | 41.2 | 6.0 | +25.4 | +35.2 |
+| 202 | 15.6 | 26.8 | 6.0 | +11.2 | +20.8 |
+| 303 | 8.0 | 13.6 | 6.0 | +5.6 | +7.6 |
+| mean | 13.13 | 27.20 | 6.00 | +14.07 | +21.20 |
+
+Post mean 27.2 > random 6.0 + 10.0; mean paired post-pre +14.07 > 10.0; 3/3
+seeds improved -> **PASS preregistered E3b learning criterion** (no tuning).
+
+## Preregistration E4 (2027-01-01T16:55Z, frozen configuration)
+
+Preregistered before execution with 5 new independent final seeds; config
+frozen exactly from E3b: `InvertedPendulum-v4`, PPO Normal defaults, 8 envs x
+250 steps/update (2000/env step per update), 60,000 env steps (30 updates),
+CPU-only, one torch thread. Final training seeds: **401, 502, 603, 704, 805**.
+Independent final evaluation protocol: 5 episodes per seed with new evaluation
+seeds `19001..19005`, max 1000 steps, deterministic mu clipped to action bounds;
+random baseline same protocol; pre-training evaluation on the same final eval
+seeds.
+
+Reported statistics: per-seed raw returns and paired differences, mean, median,
+SD, SE, 95% t confidence interval, aggregate sample efficiency (steps/sec) and
+failure count. Promotion/noninferiority criteria fixed now: all runs finite/no
+crash; mean post > mean random + 10.0; mean paired post-pre > 10.0; >=4/5 seeds
+improve over their pre-policy. No cherry-picking; all five seeds included.
