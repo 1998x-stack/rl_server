@@ -108,10 +108,12 @@ def main(argv=None) -> int:
     with ledger_lock("lead"):
         acknowledge_commit(conn, intent_id, sha)
         for iid in args.issues:
-            transition_issue(conn, iid, "COMMITTED", reason=intent_id, commit_sha=sha)
-            if args.close:
-                transition_issue(conn, iid, "CLOSED", reason="verified fix committed",
-                                 commit_sha=sha)
+            row = conn.execute("SELECT status FROM issues WHERE id=?", (iid,)).fetchone()
+            if row["status"] == "COMMIT_INTENT":
+                transition_issue(conn, iid, "COMMITTED", reason=intent_id, commit_sha=sha)
+                if args.close:
+                    transition_issue(conn, iid, "CLOSED", reason="verified fix committed",
+                                     commit_sha=sha)
         record_evidence(conn, ".state/evidence/commit_log.jsonl", kind="log",
                         summary=f"{intent_id} -> {sha}")
         conn.commit()

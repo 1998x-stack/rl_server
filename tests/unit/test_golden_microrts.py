@@ -7,16 +7,21 @@ import pytest
 import torch
 
 # gym_microrts is optional / absent on this host; stub only its import surface.
-if "gym_microrts" not in sys.modules:
-    sys.modules["gym_microrts"] = types.ModuleType("gym_microrts")
-if not hasattr(sys.modules["gym_microrts"], "microrts_ai"):
-    sys.modules["gym_microrts"].microrts_ai = types.SimpleNamespace(coacAI="coacAI")
-if "gym_microrts.envs" not in sys.modules:
-    sys.modules["gym_microrts.envs"] = types.ModuleType("gym_microrts.envs")
-if "gym_microrts.envs.vec_env" not in sys.modules:
-    mod = types.ModuleType("gym_microrts.envs.vec_env")
-    mod.MicroRTSVecEnv = object
-    sys.modules["gym_microrts.envs.vec_env"] = mod
+# Tests may run in any order, so always ensure the attributes exist on the
+# already-registered stub module objects (other tests register bare stubs).
+gm = sys.modules.setdefault("gym_microrts", types.ModuleType("gym_microrts"))
+ai = getattr(gm, "microrts_ai", None)
+if ai is None:
+    ai = types.ModuleType("gym_microrts.microrts_ai")
+    gm.microrts_ai = ai
+if not hasattr(ai, "coacAI"):
+    ai.coacAI = "coacAI"
+envs = sys.modules.setdefault("gym_microrts.envs", types.ModuleType("gym_microrts.envs"))
+vec_mod = sys.modules.setdefault(
+    "gym_microrts.envs.vec_env", types.ModuleType("gym_microrts.envs.vec_env"))
+if not hasattr(vec_mod, "MicroRTSVecEnv"):
+    vec_mod.MicroRTSVecEnv = object
+envs.vec_env = vec_mod
 
 from rl_server.algorithms.ppo.microrts import MaskedCategorical, MicroRTSAgent
 
