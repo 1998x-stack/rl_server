@@ -33,3 +33,15 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_dqn.py` (manual reference, unrelated-row invariance, per-row zero-mean property).
 - Applicability: every Dueling head implementation and any batch-wise reduction in per-sample outputs.
 - Reusable principle: assert per-sample output invariance under batch permutation/insertion before trusting any reduction axis.
+
+
+### GOTCHA-002 — Device selection has two config surfaces; one was dead
+- ID / SHA / Issues: GOTCHA-002 / baseline `a8a9d99` / R2-018, R2-046
+- Invariant: an explicit `set_device(env, "cpu")` must place all created networks/calculators on CPU; no implicit CUDA allocation on shared hosts.
+- Reproduction: `tests/unit/test_recovery_device.py` failed 6/6 propagation cases: `MODEL_CONFIG_DEVICE` changed to `cpu` while `MODEL_CONFIG['DEVICE']` stayed `cuda:3`; module defaults were `cuda:0` whenever `torch.cuda.is_available()`.
+- Root cause: `set_device()` updated only `mod.MODEL_CONFIG_DEVICE`, but algorithm `__init__` reads `MODEL_CONFIG['DEVICE']`; defaults also preferred CUDA over the configured CPU default.
+- Rejected hypotheses: torch device string parsing (validated separately); calculator moving after init (device was already chosen from wrong dict).
+- Fix: `set_device()` updates both `MODEL_CONFIG['DEVICE']` and `MODEL_CONFIG_DEVICE`; algorithm defaults are CPU until explicitly selected.
+- Regression test: `tests/unit/test_recovery_device.py` (all seven algorithm registrations + SAC CPU calculator).
+- Applicability: every algorithm/worker reading device configuration; future device keys must have one authoritative source.
+- Reusable principle: configuration keys read by downstream code need a single source of truth; an untested alternate key is a silent no-op.

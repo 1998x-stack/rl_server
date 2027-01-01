@@ -40,7 +40,7 @@ MODEL_CONFIG['OBS_SPACE'] = (10, 10, 27)
 MODEL_CONFIG['ACTION_SHAPE'] = [100, 6, 4, 4, 4, 4, 7, 49]
 # 分段动作空间各段的长度（用于把拼接的 mask 切回每段）。
 ACTION_SPACE = list(MODEL_CONFIG['ACTION_SHAPE'])
-MODEL_CONFIG['DEVICE'] = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+MODEL_CONFIG['DEVICE'] = torch.device('cpu')
 
 
 class MaskedCategorical(Categorical):

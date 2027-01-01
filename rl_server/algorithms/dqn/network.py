@@ -64,7 +64,7 @@ class DQNModelConfig:
 
 # DEVICE is kept as a separate mutable module-level variable (not in frozen dataclass)
 # because set_device() in algorithms/__init__.py modifies it at runtime
-MODEL_CONFIG_DEVICE = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+MODEL_CONFIG_DEVICE = torch.device('cpu')
 MODEL_CONFIG = DQNModelConfig()
 
 MAX_BUFFER_SIZE = 100000

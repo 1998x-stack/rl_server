@@ -33,7 +33,15 @@ def set_device(env_name: str, device):
         _lazy_load(env_name)
     net_cls, _, _ = _REGISTRY[env_name]
     mod = __import__(net_cls.__module__, fromlist=['MODEL_CONFIG_DEVICE'])
-    mod.MODEL_CONFIG_DEVICE = torch.device(device) if isinstance(device, str) else device
+    selected = torch.device(device) if isinstance(device, str) else torch.device(device)
+    # Every algorithm selects its device from MODEL_CONFIG['DEVICE'] when
+    # building networks/calculators; the legacy module global is kept in sync
+    # for DQN modules that still expose it.
+    model_config = getattr(mod, 'MODEL_CONFIG', None)
+    if isinstance(model_config, dict) and 'DEVICE' in model_config:
+        model_config['DEVICE'] = selected
+    if hasattr(mod, 'MODEL_CONFIG_DEVICE'):
+        mod.MODEL_CONFIG_DEVICE = selected
 
 
 def create_net(env_name: str) -> AlgoBaseNet:

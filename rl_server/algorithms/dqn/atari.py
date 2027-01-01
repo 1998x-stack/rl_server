@@ -65,7 +65,7 @@ MODEL_CONFIG['NUM_ENVS'] = 4
 MODEL_CONFIG['NUM_STEPS'] = 128
 MODEL_CONFIG['OBS_SPACE'] = (84, 84, 4)
 MODEL_CONFIG['ACTION_SHAPE'] = [TRAIN_ENVS[current_env_name].ACT_DIM]
-MODEL_CONFIG['DEVICE'] = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+MODEL_CONFIG['DEVICE'] = torch.device('cpu')
 
 MAX_BUFFER_SIZE = 500000
 
