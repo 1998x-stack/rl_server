@@ -10,7 +10,7 @@ is updated as evidence lands; the authoritative gate table lives in
 | --- | --- | --- | --- |
 | A0 Provenance | PASS | `.state/evidence/baseline/environment.json`, `.state/evidence/r2_archive/README.txt`, `.state/evidence/gpu/nvidia_smi_20270101.txt` | archive blob SHA `9121a070...` verified; HEAD/branch/worktree and fresh host baseline recorded; GPU occupancy snapshot captured |
 | A1 Mathematics | PASS | `.state/evidence/a1_math_golden.log` (147 passed), `.state/evidence/pytest_final.log` (377 passed) | independent Golden Tests for DQN/SAC/PPO/MicroRTS/TD3, trajectories, numerics; all R2 mathematics P0/P1 closed |
-| A2 Reliability | PASS | `.state/evidence/a2_reliability.log` (83 passed), `.state/evidence/pytest_final.log` | atomic updates, Redis envelopes/ack/recovery, fencing, checkpoints/resume, watchdog, lifecycle tests executed on CPU/fakeredis |
+| A2 Reliability | PASS | `.state/evidence/a2_reliability.log` (82 passed), `.state/evidence/pytest_final.log` | atomic updates, Redis envelopes/ack/recovery, fencing, checkpoints/resume, watchdog, lifecycle tests executed on CPU/fakeredis |
 | A3 E2E | PASS | `.state/evidence/a3_e2e/manifest.json`, `train.out`, `check.out`, `checksums.txt` | local CPU DQNGymClassic: 259 committed updates, checkpoint save, SIGTERM clean shutdown (`graceful=True`, exit 0, `Exit OK`), independent `check.py` loaded version 259 and evaluated 2 episodes, rc 0 |
 | A4 Science | PASS | `.state/evidence/mujoco/summary.json`, `.state/evidence/mujoco/mujoco_E0_*`..`mujoco_E4_*` | preregistered CPU MuJoCo E0 (5 envs), E1 (5 envs), E2, E3b (3 dev seeds learning signal), E4 (5 frozen final seeds, promotion criterion PASS with CI caveat); Swimmer E3 negative reported honestly; historical comparison NOT_RUN/INCONCLUSIVE (no matched historical data) |
 | A5 GPU | BLOCKED | `.state/evidence/gpu/nvidia_smi_20270101.txt`, `.state/evidence/pytest_final.log` (`test_golden_device_propagation.py`) | code-level device/dtype propagation fixed and validated on CPU/meta (R2-018/046), but actual CUDA execution not admitted: all 8 shared A100 GPUs carry other users' allocations (6.7–57.1 GiB), no owned/free device; safety boundary respected, CPU fallback used |
@@ -42,7 +42,7 @@ is updated as evidence lands; the authoritative gate table lives in
 - `python3 -m compileall -q rl_server tests scripts` -> rc 0.
 - `CUDA_VISIBLE_DEVICES="" python3 -m pytest tests -q` -> **377 passed in 38.41s** (`.state/evidence/pytest_final.log`).
 - Math/golden subset -> 147 passed (`.state/evidence/a1_math_golden.log`).
-- Reliability/fault subset -> 83 passed (`.state/evidence/a2_reliability.log`).
+- Reliability/fault subset -> 82 passed (`.state/evidence/a2_reliability.log`).
 - E2E local CPU training -> 259 versions accepted/rejected=259/0, clean SIGTERM shutdown
   (`.state/evidence/a3_e2e/`); independent checker evaluated checkpoint version 259.
 - MuJoCo CPU validation -> E0 5/5, E1 5/5, E2 finite diagnostics, E3 Swimmer

@@ -4,7 +4,7 @@
 
 - Worktree: `/workspace/data/xieming/codes/rl_server-recovery`
 - Branch: `recovery/r2-v2.1` (never merged to main, never force-pushed, baseline `649aade9...` untouched)
-- HEAD: `fb0324d` (R2 fixes 001-053 + validation docs/tooling; see `git log --oneline b444a7c..HEAD`)
+- HEAD: `c3615cc` (R2 fixes 001-053 + validation docs/tooling; see `git log --oneline b444a7c..HEAD`)
 - Authoritative ledger: `.state/recovery.sqlite3` (schema v1, WAL, FK on, 50/50 issues CLOSED/TERMINAL, all commit intents acknowledged)
 - Derived status: `.state/status.json`; locks `.state/locks/ledger.lock`
 - Evidence: `.state/evidence/` (baseline, R2 archive, reproduction, A1/A2 tests, A3 E2E, MuJoCo E0-E4, GPU occupancy snapshot)
@@ -18,7 +18,7 @@
 
 - A0 Provenance: PASS
 - A1 Mathematics: PASS (147 golden/math tests; full suite 377 passed)
-- A2 Reliability: PASS (83 reliability/fault tests; full suite 377 passed)
+- A2 Reliability: PASS (82 reliability/fault tests; full suite 377 passed)
 - A3 E2E: PASS (DQNGymClassic CPU: 259 versions, clean shutdown exit 0, checker version 259 episodes=2)
 - A4 Science: PASS (preregistered CPU MuJoCo E0/E1 all 5 envs, E2 diagnostics,
   E3b 3 dev seeds PASS learning signal, E4 5 frozen seeds PASS promotion criterion
