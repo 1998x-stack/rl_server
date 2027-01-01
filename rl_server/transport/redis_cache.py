@@ -522,8 +522,7 @@ class RedisCache:
         processing_key = key + ':processing'
         claim_key = key + ':inflight'
         try:
-            raw = cast(bytes | str | None,
-                       self.conn.brpoplpush(key, processing_key, timeout=timeout))
+            raw = cast(Any, self.conn.brpoplpush(key, processing_key, timeout=timeout))
         except redis.ConnectionError:
             raise
         except Exception as exc:
@@ -627,8 +626,7 @@ class RedisCache:
             except Exception:
                 continue
             try:
-                claimed = (cast(bytes | str | None,
-                                self.conn.hget(claim_key, message_id))
+                claimed = (cast(Any, self.conn.hget(claim_key, message_id))
                            if message_id else None)
             except Exception:
                 self.log.exception(f"recover_stale claim read failed queue={queue_name}")
