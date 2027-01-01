@@ -138,3 +138,29 @@ def test_gae_includes_final_transition_and_respects_truncation_bootstrap(module)
     assert np.allclose(labels, expected, atol=1e-4), (
         f"critic labels={labels.tolist()} expected={expected.tolist()}"
     )
+
+
+def test_compute_gae_tensors_matches_explicit_reference_loop():
+    from rl_server.core.ppo_utils import compute_gae_tensors
+    torch.manual_seed(321)
+    t_len = 17
+    rewards = torch.randn(t_len)
+    values = torch.randn(t_len)
+    next_values = torch.randn(t_len)
+    terminated = torch.rand(t_len) < 0.2
+    truncated = torch.rand(t_len) < 0.15
+    gamma, lam = 0.9, 0.8
+    advantages, returns = compute_gae_tensors(
+        rewards, values, next_values, terminated, truncated, gamma, lam)
+    term = terminated.to(torch.bool)
+    trunc = truncated.to(torch.bool)
+    not_term = (~term).to(values.dtype)
+    deltas = rewards.to(values.dtype) + gamma * not_term * next_values - values
+    ref_adv = torch.zeros_like(values)
+    running = torch.zeros((), dtype=values.dtype, device=values.device)
+    for t in range(t_len - 1, -1, -1):
+        can_continue = (~term[t] & ~trunc[t]).to(values.dtype)
+        running = deltas[t] + gamma * lam * can_continue * running
+        ref_adv[t] = running
+    assert torch.equal(advantages, ref_adv)
+    assert torch.equal(returns, ref_adv + values)

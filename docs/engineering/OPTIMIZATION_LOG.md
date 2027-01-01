@@ -73,3 +73,21 @@ unless an explicit justified decision is recorded below.
 - Before: 1.9089 +/- 0.0032 ms/call (spread 0.2%)
 - After: 0.6239 +/- 0.0052 ms/call (spread 0.8%)
 - Result: **KEEP** — 3.06x faster (67.3% latency reduction), numerics bitwise equal.
+
+## Optimization 2 — Precompute decay/deltas in `ppo_utils.compute_gae_tensors` (V3-010)
+
+- Hypothesis: the torch GAE loop recomputes boolean masks and dtype casts for
+  every time step; hoisting `not_term`, `deltas` and `decay` out of the loop
+  removes per-step tensor overhead while keeping the exact same arithmetic
+  order.
+- Patch: `rl_server/core/ppo_utils.py` — precompute `not_term_mask`, `deltas`,
+  `decay`; use `torch.empty_like` for advantages; loop does one multiply+add.
+- Golden/regression test: added
+  `tests/unit/test_golden_ppo.py::test_compute_gae_tensors_matches_explicit_reference_loop`;
+  existing PPO Normal/Beta/MicroRTS GAE goldens pass; bitwise equality verified
+  on 30 randomized tensor trials.
+- Benchmark command:
+  `CUDA_VISIBLE_DEVICES="" python3 scripts/bench_core.py --repeats 5 --cases ppo_gae_tensors --json-out .state/evidence/v3/bench_opt2_ppo_gae.json`
+- Before: 5.8617 +/- 0.0117 ms/call (spread 0.2%)
+- After: 2.1684 +/- 0.0070 ms/call (spread 0.3%)
+- Result: **KEEP** — 2.70x faster (63.0% latency reduction), numerics bitwise equal.

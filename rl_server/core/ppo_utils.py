@@ -88,13 +88,14 @@ def compute_gae_tensors(
         raise ValueError("Invalid gamma/lambda")
     term = terminated.to(torch.bool)
     trunc = truncated.to(torch.bool)
-    not_term = (~term).to(values.dtype)
+    not_term_mask = ~term
+    not_term = not_term_mask.to(values.dtype)
     deltas = rewards.to(values.dtype) + gamma * not_term * next_values - values
-    advantages = torch.zeros_like(values)
+    decay = (gamma * lam) * (not_term_mask & ~trunc).to(values.dtype)
+    advantages = torch.empty_like(values)
     running = torch.zeros((), dtype=values.dtype, device=values.device)
     for t in range(values.shape[0] - 1, -1, -1):
-        can_continue = (~term[t] & ~trunc[t]).to(values.dtype)
-        running = deltas[t] + gamma * lam * can_continue * running
+        running = deltas[t] + decay[t] * running
         advantages[t] = running
     returns = advantages + values
     return advantages, returns
