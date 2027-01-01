@@ -98,7 +98,7 @@ class DQNGymClassicNet(AlgoBaseNet):
         out = self.network(states)
         advantage = self.advantage(out)
         value = self.value(out)
-        return value + advantage - advantage.mean()
+        return value + advantage - advantage.mean(dim=-1, keepdim=True)
 
     def forward(self, states):
         """贪心动作：返回 Q 最大维度的索引。"""
