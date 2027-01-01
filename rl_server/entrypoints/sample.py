@@ -7,6 +7,7 @@ import time
 from rl_server.utils.logging import Log
 from rl_server.utils.process import setup_seed, setup_signal_handlers, should_exit
 from rl_server.config.loader import load_config
+from rl_server.config.schema import validate_config
 from rl_server.algorithms import create_net, create_agent
 from rl_server.transport.redis_cache import RedisCache
 
@@ -78,6 +79,7 @@ def main():
         os.path.abspath(os.path.dirname(__file__)), '..', 'config', 'default.yaml'
     )
     config = load_config(config_path, args.override)
+    validate_config(config)
 
     sample_log = Log.from_config(config, "sample_main")
 

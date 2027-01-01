@@ -5,6 +5,7 @@ import time
 
 from rl_server.algorithms import create_calculate, create_net
 from rl_server.config.loader import load_config
+from rl_server.config.schema import validate_config
 from rl_server.transport.redis_cache import RedisCache
 from rl_server.utils.logging import Log
 from rl_server.utils.process import setup_seed, setup_signal_handlers, should_exit
@@ -102,12 +103,16 @@ class RedisTrainer:
         self.log.summary({'version': self.model_version, 'batches': stats['gradients']})
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(description='RL Server Redis Trainer')
     parser.add_argument('--config', default=None)
     parser.add_argument('--override', default=None)
     parser.add_argument('--env-name', default=None)
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
 
     setup_seed()
     setup_signal_handlers()
@@ -115,6 +120,7 @@ def main():
         os.path.abspath(os.path.dirname(__file__)), '..', 'config', 'default.yaml'
     )
     config = load_config(config_path, args.override)
+    validate_config(config)
     env_name = args.env_name or config.get('training', {}).get('env_name', 'DQNGymClassic')
     log = Log.from_config(config, 'redis_trainer')
     log.log_info(f"start env={env_name} pid={os.getpid()}")

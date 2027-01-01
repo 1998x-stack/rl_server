@@ -210,3 +210,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_numerics.py` plus all algorithm goldens/smoke tests.
 - Applicability: every gradient-producing calculator and worker boundary.
 - Reusable principle: numerical guards must distinguish "corrupt non-finite" (fail closed) from "extreme but finite" (stable clamp). Validate output completeness finiteness at the producer so contracts never rely solely on consumer rejection.
+
+### GOTCHA-018 — Validate config schema at every entrypoint before constructing runtime state
+- ID / SHA / Issues: GOTCHA-018 / baseline `e718a9d` / R2-043
+- Invariant: `train/sample/grads/trainer/check` call `validate_config` immediately after loading YAML, before logging/Redis/worker/adapter construction; invalid config raises `ValueError`.
+- Reproduction: `tests/unit/test_golden_config_wiring.py` failed baseline: entrypoints accepted config missing `training.num_samplers/num_trainers` and proceeded into runtime setup.
+- Root cause: `config/schema.py` existed but no entrypoint imported/called it.
+- Rejected hypotheses: loader interpolation/merge was sufficient validation (it validates syntax/env substitution, not required sections/keys).
+- Fix: all five entrypoints import `validate_config` and call it right after `load_config`; added `trainer.parse_args()` for consistent testable CLI parsing; updated sample-entrypoint test fixtures to valid schema.
+- Regression test: `tests/unit/test_golden_config_wiring.py` (all entrypoints reject invalid schema), existing config/sample tests.
+- Applicability: every CLI/YAML entrypoint.
+- Reusable principle: fail closed at the boundary where external configuration enters; a validator that is never called is dead code.

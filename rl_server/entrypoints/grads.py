@@ -6,6 +6,7 @@ import argparse
 from rl_server.utils.logging import Log
 from rl_server.utils.process import setup_seed, setup_signal_handlers
 from rl_server.config.loader import load_config
+from rl_server.config.schema import validate_config
 from rl_server.workers.grads_aggregator import GradsAggregator
 
 
@@ -38,6 +39,7 @@ def main():
         os.path.abspath(os.path.dirname(__file__)), '..', 'config', 'default.yaml'
     )
     config = load_config(config_path, args.override)
+    validate_config(config)
 
     grads_log = Log.from_config(config, "grads_main")
 

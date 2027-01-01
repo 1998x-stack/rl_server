@@ -27,6 +27,7 @@ from rl_server.core.gradient_contract import (
     resolve_max_gradient_lag,
 )
 from rl_server.config.loader import load_config
+from rl_server.config.schema import validate_config
 from rl_server.algorithms import create_net, get_algorithm_revision, set_device
 from rl_server.core.optim import apply_update_atomic, trainable_parameters
 from rl_server.workers.sampler import SamplerWorker
@@ -135,6 +136,7 @@ def main():
         os.path.abspath(os.path.dirname(__file__)), '..', 'config', 'default.yaml'
     )
     config = load_config(config_path, args.override)
+    validate_config(config)
 
     train_log = Log.from_config(config, "train_main_local")
 
