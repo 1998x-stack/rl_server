@@ -2,6 +2,7 @@
 """强化学习算法抽象基类：网络、智能体与梯度计算器接口。
 """
 import numpy as np
+import torch
 import torch.nn as nn
 from typing import Dict, List
 
@@ -82,6 +83,16 @@ class AlgoBaseAgent:
     def _stop_requested(self) -> bool:
         """宿主是否已请求停止（用于让长评估中途让出）。"""
         return bool(self.should_stop is not None and self.should_stop())
+
+    def _net_device(self) -> torch.device:
+        """Device of the inference network (falls back to CPU)."""
+        net = getattr(self, 'sample_net', None)
+        if net is not None:
+            try:
+                return next(net.parameters()).device
+            except (AttributeError, StopIteration):
+                pass
+        return torch.device('cpu')
 
     def sample_multi_envs(self, model_dict: Dict):
         """在多个并行环境中采集经验（由子类实现）。

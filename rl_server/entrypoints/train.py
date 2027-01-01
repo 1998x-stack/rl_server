@@ -164,6 +164,7 @@ def main():
     device_str = training_cfg.get('device', 'cpu')
     try:
         set_device(env_name, device_str)
+        os.environ['RL_SERVER_DEVICE'] = str(device_str)
     except Exception:
         train_log.exception(f"algorithm load failed env={env_name} device={device_str}")
         raise SystemExit(2)

@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
+from rl_server.core.optim import assign_gradients, default_device, get_cached_adam, trainable_parameters, validate_finite_gradients
 from rl_server.core.buffers import Experience, ExperienceBuffer
 from rl_server.core.ppo_utils import parse_dqn_samples
 
@@ -193,7 +193,8 @@ class AtariDQNAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        t_states = torch.FloatTensor(np.array(states))
+        t_states = torch.as_tensor(np.array(states), dtype=torch.float32,
+                                   device=self._net_device())
         actions = np.asarray(self.sample_net(t_states).cpu().numpy())
         if self.epsilon > 0:
             explore = np.random.random(size=len(states)) < self.epsilon
@@ -204,7 +205,9 @@ class AtariDQNAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_single_action(self, state):
-        return self.sample_net(torch.FloatTensor(np.array([state]))).cpu().numpy()[0]
+        state_v = torch.as_tensor(np.array([state]), dtype=torch.float32,
+                                  device=self._net_device())
+        return self.sample_net(state_v).cpu().numpy()[0]
 
 
 class AtariDQNCalculate(AlgoBaseCalculate):
@@ -212,8 +215,9 @@ class AtariDQNCalculate(AlgoBaseCalculate):
     def __init__(self, SHARE_MODEL: AtariDQNNet):
         super(AtariDQNCalculate, self).__init__()
         self.share_model = SHARE_MODEL
-        self.calculate_net = AtariDQNNet()
-        self.target_net = AtariDQNNet()
+        self.device = default_device(SHARE_MODEL)
+        self.calculate_net = AtariDQNNet().to(self.device)
+        self.target_net = AtariDQNNet().to(self.device)
         self.target_net.load_state_dict(SHARE_MODEL.state_dict())
         self.exps_buffer = ExperienceBuffer(capacity=MAX_BUFFER_SIZE)
 
@@ -248,13 +252,11 @@ class AtariDQNCalculate(AlgoBaseCalculate):
             (b_states, b_actions, b_rewards, b_dones, b_next_states,
              b_terminated, b_truncated) = self.exps_buffer.sample_transitions(self.batch_size)
 
-            states_v = torch.FloatTensor(b_states)
-            actions_v = torch.tensor(b_actions)
-            # Atari 奖励未归一化时 Q 目标会爆炸（实测 q_loss≈1e5、裁剪前梯度范数≈2.5e7）。
-            # 标准做法：奖励截断到 [-1, 1]。
-            rewards_v = torch.FloatTensor(b_rewards).clamp(-1.0, 1.0)
-            next_states_v = torch.FloatTensor(b_next_states)
-            terminated_v = torch.from_numpy(b_terminated).bool()
+            states_v = torch.as_tensor(b_states, dtype=torch.float32, device=self.device)
+            actions_v = torch.as_tensor(b_actions, dtype=torch.long, device=self.device)
+            rewards_v = torch.as_tensor(b_rewards, dtype=torch.float32, device=self.device).clamp(-1.0, 1.0)
+            next_states_v = torch.as_tensor(b_next_states, dtype=torch.float32, device=self.device)
+            terminated_v = torch.as_tensor(b_terminated, dtype=torch.bool, device=self.device)
 
             q_values = self.calculate_net.get_q_values(states_v)
             q_values = q_values.gather(1, actions_v.unsqueeze(-1)).squeeze(-1)

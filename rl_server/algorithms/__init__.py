@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """算法注册表与工厂：按 ``env_name`` 惰性加载并构造网络、智能体、梯度计算器。"""
+import os
+
 import torch
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate
 
@@ -59,7 +61,35 @@ def create_net(env_name: str) -> AlgoBaseNet:
     if env_name not in _REGISTRY:
         _lazy_load(env_name)
     net_cls, _, _ = _REGISTRY[env_name]
-    return net_cls()
+    net = net_cls()
+    mod = __import__(net_cls.__module__, fromlist=['MODEL_CONFIG'])
+    device = _apply_device_configuration(mod)
+    return net.to(device)
+
+
+def _apply_device_configuration(mod):
+    """Resolve module device from RL_SERVER_DEVICE (spawn) or module config."""
+    env_device = os.environ.get('RL_SERVER_DEVICE')
+    selected = None
+    if env_device:
+        try:
+            selected = torch.device(env_device)
+        except Exception:
+            selected = None
+    if selected is None:
+        model_config = getattr(mod, 'MODEL_CONFIG', None)
+        if isinstance(model_config, dict) and 'DEVICE' in model_config:
+            selected = torch.device(model_config['DEVICE'])
+        elif hasattr(mod, 'MODEL_CONFIG_DEVICE'):
+            selected = torch.device(mod.MODEL_CONFIG_DEVICE)
+        else:
+            selected = torch.device('cpu')
+    model_config = getattr(mod, 'MODEL_CONFIG', None)
+    if isinstance(model_config, dict) and 'DEVICE' in model_config:
+        model_config['DEVICE'] = selected
+    if hasattr(mod, 'MODEL_CONFIG_DEVICE'):
+        mod.MODEL_CONFIG_DEVICE = selected
+    return selected
 
 
 def create_agent(env_name: str, net: AlgoBaseNet, is_checker: bool = False) -> AlgoBaseAgent:
@@ -92,6 +122,8 @@ def create_calculate(env_name: str, net: AlgoBaseNet) -> AlgoBaseCalculate:
     if env_name not in _REGISTRY:
         _lazy_load(env_name)
     _, _, calc_cls = _REGISTRY[env_name]
+    mod = __import__(calc_cls.__module__, fromlist=['MODEL_CONFIG'])
+    _apply_device_configuration(mod)
     return calc_cls(net)
 
 

@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from rl_server.core.optim import trainable_parameters, validate_finite_gradients
+from rl_server.core.optim import default_device, trainable_parameters, validate_finite_gradients
 from rl_server.core.base import AlgoBaseCalculate
 from rl_server.core.buffers import Experience, ExperienceBuffer
 from rl_server.core.ppo_utils import parse_dqn_samples
@@ -22,8 +22,9 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
         self.train_config = TRAIN_CONFIG
         self.model_config = MODEL_CONFIG
         self.share_model = SHARE_MODEL
-        self.calculate_net = DQNGymClassicNet()
-        self.target_net = DQNGymClassicNet()
+        self.device = default_device(SHARE_MODEL)
+        self.calculate_net = DQNGymClassicNet().to(self.device)
+        self.target_net = DQNGymClassicNet().to(self.device)
         self.target_net.load_state_dict(SHARE_MODEL.state_dict())
         self.exps_buffer = ExperienceBuffer(capacity=MAX_BUFFER_SIZE)
 
@@ -62,11 +63,11 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
             (s_states, s_actions, s_rewards, s_dones, s_next_states,
              s_terminated, s_truncated) = self.exps_buffer.sample_transitions(self.batch_size)
 
-            states_v = torch.Tensor(s_states)
-            actions_v = torch.tensor(s_actions)
-            rewards_v = torch.Tensor(s_rewards)
-            next_states_v = torch.Tensor(s_next_states)
-            terminated_v = torch.from_numpy(s_terminated).bool()
+            states_v = torch.as_tensor(s_states, dtype=torch.float32, device=self.device)
+            actions_v = torch.as_tensor(s_actions, dtype=torch.long, device=self.device)
+            rewards_v = torch.as_tensor(s_rewards, dtype=torch.float32, device=self.device)
+            next_states_v = torch.as_tensor(s_next_states, dtype=torch.float32, device=self.device)
+            terminated_v = torch.as_tensor(s_terminated, dtype=torch.bool, device=self.device)
 
             q_values: torch.Tensor = self.calculate_net.get_q_values(states_v)
             q_values = q_values.gather(1, actions_v.unsqueeze(-1)).squeeze(-1)

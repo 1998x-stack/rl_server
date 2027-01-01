@@ -334,13 +334,15 @@ class MujocoNormalQAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        states_v = torch.Tensor(np.array(states))
+        states_v = torch.as_tensor(np.array(states), dtype=torch.float32,
+                                   device=self._net_device())
         actions, log_probs = self.sample_net.get_sample_data(states_v)
         return actions.cpu().numpy(), log_probs.cpu().numpy()
 
     @torch.no_grad()
     def _get_single_action(self, state):
-        state_v = torch.Tensor(np.array(state))
+        state_v = torch.as_tensor(np.array(state), dtype=torch.float32,
+                                  device=self._net_device())
         mu, entropy = self.sample_net.get_check_data(state_v)
         return mu.cpu().numpy(), entropy.cpu().numpy()
 

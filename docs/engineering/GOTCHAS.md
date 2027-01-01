@@ -221,3 +221,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_config_wiring.py` (all entrypoints reject invalid schema), existing config/sample tests.
 - Applicability: every CLI/YAML entrypoint.
 - Reusable principle: fail closed at the boundary where external configuration enters; a validator that is never called is dead code.
+
+### GOTCHA-019 — Device choice must propagate to constructed nets, workers, agents and calculators
+- ID / SHA / Issues: GOTCHA-019 / baseline `870bf4d` / R2-046
+- Invariant: `create_net` returns parameters on the configured module device; `RL_SERVER_DEVICE` exports the lead's choice to spawned workers and overrides default child module config; every agent moves observations to its network device; calculators move their local network before loading state and create tensors on that device; optimizer state follows parameter dtype/device.
+- Reproduction: `tests/unit/test_golden_device_propagation.py` failed baseline: `create_net` left params on CPU when module config was `meta`; env override ignored; DQN agent fed CPU tensors to a meta-device net. (GPU not allocated: shared host; validated with `meta` device semantics.)
+- Root cause: `set_device` only mutated globals; `create_net` never called `.to(device)`; spawn children re-imported modules with default CPU; agents hard-coded CPU tensors; PPO/SAC loaded state dict before moving local nets.
+- Rejected hypotheses: CPU defaults were sufficient because host is shared (GPU correctness requires code path to honor config when a safe device is admitted); only calculators needed device (main model and agents must agree to avoid device mismatch).
+- Fix: `algorithms._apply_device_configuration` resolves env/config and moves created net; `train.py` exports `RL_SERVER_DEVICE`; `create_calculate` applies env before construction; `AlgoBaseAgent._net_device()` feeds agent tensors; calculators move-before-load and allocate tensors on device; DQN/MicroRTS agents use net device.
+- Regression test: `tests/unit/test_golden_device_propagation.py`, `test_recovery_device.py`, DQN/trajectory goldens.
+- Applicability: all algorithms, entrypoints and spawned worker processes.
+- Reusable principle: a configuration knob that is never applied at the construction boundary is theater; device is part of the data contract between model, inputs and optimizer state.

@@ -309,7 +309,10 @@ class MicroRTSAgent(AlgoBaseAgent):
                 self.steps = self.steps + 1
                 unit_mask = np.array(self.env.vec_client.getUnitLocationMasks()).reshape(self.num_envs, -1)
                 with torch.no_grad():
-                    action, mask, prob = self.get_action(states=torch.Tensor(self.obs), type_masks=unit_mask)
+                    device = next(self.sample_net.parameters()).device
+                    action, mask, prob = self.get_action(
+                        states=torch.as_tensor(np.asarray(self.obs), dtype=torch.float32, device=device),
+                        type_masks=unit_mask)
                     next_obs, rs, done, _ = self.env.step(action.T)
                     version = int(model_dict['TRAIN_VERSION'])
                     for i in range(self.num_envs):
@@ -335,7 +338,10 @@ class MicroRTSAgent(AlgoBaseAgent):
                 return None
             unit_mask = np.array(self.env.vec_client.getUnitLocationMasks()).reshape(self.num_check_single_envs, -1)
             with torch.no_grad():
-                action = self._get_single_action(states=torch.Tensor(self.obs), type_masks=unit_mask)
+                device = next(self.sample_net.parameters()).device
+                action = self._get_single_action(
+                    states=torch.as_tensor(np.asarray(self.obs), dtype=torch.float32, device=device),
+                    type_masks=unit_mask)
                 next_obs, rs, done, _ = self.env.step(action.T)
                 self.rewards.append(sum(rs) / len(rs))
                 self.total_rewards = self.total_rewards + rs[0]

@@ -323,13 +323,15 @@ class MujocoBetaAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        states_v = torch.Tensor(np.array(states))
+        states_v = torch.as_tensor(np.array(states), dtype=torch.float32,
+                                   device=self._net_device())
         sample_acitons, actions, log_probs = self.sample_net.get_sample_data(states_v)
         return sample_acitons.cpu().numpy(), actions.cpu().numpy(), log_probs.cpu().numpy()
 
     @torch.no_grad()
     def _get_single_action(self, state):
-        state_v = torch.Tensor(np.array(state))
+        state_v = torch.as_tensor(np.array(state), dtype=torch.float32,
+                                  device=self._net_device())
         mu, entropy, log_prob = self.sample_net.get_check_data(state_v)
         return mu.cpu().numpy(), entropy.cpu().numpy(), log_prob.cpu().numpy()
 
@@ -361,6 +363,7 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
         old_log_probs = torch.as_tensor(parsed["log_probs"], dtype=torch.float32,
                                         device=self.device)
 
+        self.calculate_net.to(self.device)
         self.calculate_net.load_state_dict(self.share_model.state_dict())
         t_new_values, t_new_log_probs, t_entropys = self.calculate_net.get_calculate_data(t_states, t_actions)
 
