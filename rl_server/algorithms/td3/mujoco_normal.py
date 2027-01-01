@@ -6,6 +6,8 @@
 """
 import copy
 
+import os
+
 import torch
 import torch.nn as nn
 import gymnasium as gym
@@ -27,6 +29,13 @@ TRAIN_ENVS = {
         'OBS_DIM': 8,
         'ACT_DIM': 2,
         'HIDDEN_DIM': 32,
+        'USE_NOISE': True
+    }),
+    'InvertedPendulum': SimpleNamespace(**{
+        'ENV_NAME': "InvertedPendulum-v4",
+        'OBS_DIM': 4,
+        'ACT_DIM': 1,
+        'HIDDEN_DIM': 64,
         'USE_NOISE': True
     }),
     'HalfCheetah': SimpleNamespace(**{
@@ -108,7 +117,15 @@ TRAIN_ENVS = {
     })
 }
 
-current_env_name = 'Swimmer'
+def _select_env(default: str) -> str:
+    selected = os.environ.get('RL_MUJOCO_ENV', default)
+    if selected not in TRAIN_ENVS:
+        raise ValueError(
+            f"Unknown RL_MUJOCO_ENV={selected!r}; supported={sorted(TRAIN_ENVS)}")
+    return selected
+
+
+current_env_name = _select_env('Swimmer')
 
 # Training parameters (TD3 standard form)
 TRAIN_CONFIG = dict()
@@ -128,8 +145,8 @@ TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'prod'  # kept for config-contract compatibility
 MODEL_CONFIG = dict()
 MODEL_CONFIG['NUM_ENVS'] = 32
 MODEL_CONFIG['NUM_STEPS'] = 1000
-MODEL_CONFIG['OBS_SPACE'] = (8,)
-MODEL_CONFIG['ACTION_SHAPE'] = Box(-1.0, 1.0, (6,), np.float32)
+MODEL_CONFIG['OBS_SPACE'] = (TRAIN_ENVS[current_env_name].OBS_DIM,)
+MODEL_CONFIG['ACTION_SHAPE'] = Box(-1.0, 1.0, (TRAIN_ENVS[current_env_name].ACT_DIM,), np.float32)
 MODEL_CONFIG['DEVICE'] = torch.device('cpu')
 MODEL_CONFIG['MAX_ACTION'] = 1.0
 

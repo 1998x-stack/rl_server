@@ -254,3 +254,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_aggregator_watchdog.py`, existing aggregator/fencing/redis reliability tests.
 - Applicability: aggregator loop and any external orchestrator watching training liveness.
 - Reusable principle: heartbeat must carry the monotonic committed state and expire; watchdog resets only on real commit, never on activity.
+
+### GOTCHA-022 — Hard-coded environment identifiers make scientific validation unreproducible
+- ID / SHA / Issues: GOTCHA-022 / baseline `4b8144f` / R2-050
+- Invariant: each MuJoCo module selects its env from `RL_MUJOCO_ENV` (default unchanged), rejects unknown names with `ValueError`, includes all five supported envs (`Swimmer-v4`, `InvertedPendulum-v4`, `Hopper-v4`, `HalfCheetah-v4`, `Ant-v4`), and derives `MODEL_CONFIG['OBS_SPACE']`/`ACTION_SHAPE` from the selected env dims.
+- Reproduction: `tests/unit/test_golden_mujoco_env_selection.py` failed baseline 12 cases: env var ignored; `InvertedPendulum` KeyError; invalid override silently ignored; config shapes stayed fixed `(8,)`/`(6,)`.
+- Root cause: module-global literal `current_env_name` and static shape constants; only `run_ppo_swimmer.py` monkey-patched the module by hand.
+- Rejected hypotheses: "default envs are enough" (contract requires multi-env validation and qualified v4 IDs); silently falling back on invalid name (would hide typos).
+- Fix: add `InvertedPendulum` mapping and `_select_env` fail-closed selector reading `RL_MUJOCO_ENV`; set `MODEL_CONFIG` spaces/shapes from selected env.
+- Regression test: `tests/unit/test_golden_mujoco_env_selection.py`, PPO/SAC smoke/unit tests.
+- Applicability: all MuJoCo algorithms and experiment scripts.
+- Reusable principle: environment identity is configuration that must be explicit, validated, and consistent with network/config dimensions.
