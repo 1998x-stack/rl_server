@@ -240,9 +240,23 @@ class MujocoNormalQNet(AlgoBaseNet):
         return torch.tanh(mus)
 
     def get_sample_data(self, states):
+        actions, _ = self.get_sample_with_log_prob(states)
+        return actions
+
+    def get_sample_with_log_prob(self, states):
+        """Sample a squashed action and its corrected log-probability.
+
+        Returns ``(action, log_prob)`` where ``action = tanh(u)`` and
+        ``log_prob`` is summed over action dimensions with shape ``[B, 1]``.
+        The tanh Jacobian correction is mandatory for the SAC soft target.
+        """
         dists = self.get_distributions(states)
-        actions = dists.sample()
-        return torch.tanh(actions)
+        raw_actions = dists.rsample()
+        actions = torch.tanh(raw_actions)
+        log_prob = dists.log_prob(raw_actions) - torch.log(
+            1.0 - actions.pow(2) + 1e-6
+        )
+        return actions, log_prob.sum(dim=-1, keepdim=True)
 
     def get_check_data(self, states):
         dists = self.get_distributions(states)
@@ -250,9 +264,15 @@ class MujocoNormalQNet(AlgoBaseNet):
         return torch.tanh(mus), dists.entropy()
 
     def get_calculate_data(self, states, actions):
+        """Return ``(Q1, squashed log_prob, entropy)`` for given squashed actions."""
         values = self.q1_value(torch.cat((states, actions), -1))
         dists = self.get_distributions(states)
-        log_probs = dists.log_prob(actions)
+        # Invert tanh safely for the change-of-variables log-probability.
+        safe_actions = actions.clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+        raw_actions = torch.atanh(safe_actions)
+        log_probs = dists.log_prob(raw_actions) - torch.log(
+            1.0 - safe_actions.pow(2) + 1e-6
+        )
         return values, log_probs, dists.entropy()
 
     def update_state(self, version, grads_buffer):
@@ -461,14 +481,18 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
             q1_values, q2_values = self.calculate_net.get_q_values(t_states, t_actions)
 
             with torch.no_grad():
-                next_actions = self.calculate_net.get_sample_data(t_next_states)
+                next_actions, next_log_prob = self.calculate_net.get_sample_with_log_prob(
+                    t_next_states)
                 # 用目标 critic 估值（原实现用在线 critic 自己给自己当 target）。
                 next_q1 = self.calculate_net.target_q1_value(
                     torch.cat((t_next_states, next_actions), -1))
                 next_q2 = self.calculate_net.target_q2_value(
                     torch.cat((t_next_states, next_actions), -1))
                 next_q = torch.min(next_q1, next_q2)
-                target_q = t_rewards.unsqueeze(1) + gamma * (1.0 - t_dones.unsqueeze(1)) * next_q
+                # Soft Bellman target: entropy bonus uses alpha detached.
+                soft_value = next_q - alpha * next_log_prob
+                target_q = (t_rewards.unsqueeze(1)
+                            + gamma * (1.0 - t_dones.unsqueeze(1)) * soft_value)
 
             q_loss = (F.mse_loss(q1_values, target_q) + F.mse_loss(q2_values, target_q)) / REPEAT_TIME
             q_loss.backward()

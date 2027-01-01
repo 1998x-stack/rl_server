@@ -45,3 +45,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_recovery_device.py` (all seven algorithm registrations + SAC CPU calculator).
 - Applicability: every algorithm/worker reading device configuration; future device keys must have one authoritative source.
 - Reusable principle: configuration keys read by downstream code need a single source of truth; an untested alternate key is a silent no-op.
+
+### GOTCHA-003 — SAC soft target and squashed log-prob must share tanh Jacobian
+- ID / SHA / Issues: GOTCHA-003 / baseline `f828ecd` / R2-002, R2-028
+- Invariant: `y = r + gamma*(1-done)*[min(Q1',Q2') - alpha*log pi(a'|s')]` with `log pi` corrected for `a=tanh(u)`; entropy term must be omitted on termination.
+- Reproduction: `CUDA_VISIBLE_DEVICES="" python3 -m pytest tests/unit/test_golden_sac.py -q` failed: target was `3.97` (hard Bellman) instead of `1+0.99*(3-0.2*(-2))=4.366`; `get_calculate_data` log-prob was `-1.0257` vs independent `atanh`+Jacobian value `-0.8037`.
+- Root cause: calculator used `get_sample_data` (action only) and omitted `-alpha * log_prob` from the target; `get_calculate_data` evaluated `Normal.log_prob` directly on squashed actions instead of the pre-tanh latent.
+- Rejected hypotheses: target critic freshness (target networks already loaded/Polyak-updated); reward scaling (hand-computed expression matches exact expected value); alpha learning rate (alpha is detached in target).
+- Fix: added `get_sample_with_log_prob` (rsample + tanh + Jacobian, summed over action dims); soft target subtracts `alpha * next_log_prob`; `get_calculate_data` now inverts tanh safely with Jacobian correction.
+- Regression test: `tests/unit/test_golden_sac.py` (soft target, terminal no-bootstrap, Jacobian golden) plus existing `tests/unit/test_sac_calculator.py`.
+- Applicability: any squashed-Gaussian policy (SAC and future variants); target and actor log-prob must use one helper to avoid drift.
+- Reusable principle: when a transform maps actions, every probability/likelihood consumer must apply the exact change-of-variables term; test hand-computed tensors, not shapes.
