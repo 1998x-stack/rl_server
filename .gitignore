@@ -73,3 +73,6 @@ models/
 
 # Check tooling caches
 __pycache__/
+
+# Recovery state (authoritative ledger, locks, raw evidence; excluded from Git)
+.state/
