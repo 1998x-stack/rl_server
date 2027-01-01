@@ -25,8 +25,12 @@ class RolloutBatch:
                 raise ValueError(f'Non-finite {name}')
         valid=np.asarray(self.valid_mask,dtype=bool)
         versions=np.asarray(self.policy_versions)
+        if not np.isfinite(versions[valid]).all():
+            raise ValueError('PPO rollout has non-finite policy version')
         if (versions[valid]<0).any() or np.unique(versions[valid]).size>1:
             raise ValueError('PPO rollout has mixed or invalid policy versions')
+        if not np.equal(np.floor(versions[valid]), versions[valid]).all():
+            raise ValueError('PPO rollout has non-integral policy version')
 
 def compute_gae(rollout: RolloutBatch, gamma: float=.99, lam: float=.95):
     """Truncation bootstraps at true final obs but severs cross-episode GAE.

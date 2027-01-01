@@ -89,3 +89,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_aggregator.py` (update failure no-publish + partial mutation rollback, overflow rejection, type validation, string checkpoint normalization, shutdown failure logging, committed-only checkpoint, loop failure escalation) plus existing gradient/aggregator tests.
 - Applicability: all distributed aggregator/update services and any publish-retry state machine.
 - Reusable principle: separate "update succeeded" from "version pending"; never make a commit variable visible before the operation it names succeeds. Validate externally sourced types at the boundary rather than inside comparisons.
+
+### GOTCHA-007 — Validate the whole vector batch before committing env state; fail closed on missing overrides
+- ID / SHA / Issues: GOTCHA-007 / baseline `c5db038` / R2-007, R2-008, R2-009
+- Invariant: `VectorTransitionAssembler.step` is all-or-nothing across env rows; `RolloutBatch.policy_versions` in valid slots are finite non-negative integral uniform versions; an explicit missing override path raises `FileNotFoundError`.
+- Reproduction: `tests/unit/test_golden_core_atomicity.py` failed 5 cases on baseline: rejected same-step batch left `current=[[10],[2]]`, `steps=[1,0]`; NaN/Inf/1.5 policy versions accepted; missing explicit override silently returned base config.
+- Root cause: assembler mutated `self.current/steps/episodes` inside the per-env loop before later rows could raise; version check only used `<0`/uniqueness (NaN comparisons are false, floats equality passes); loader guarded `os.path.exists` with `and` instead of raising.
+- Rejected hypotheses: final_obs lookup bug (only env1 lacked info and correctly raised); YAML merge corruption (not reached);
+- Fix: two-phase assembler builds transitions + local state copies and commits only after full validation; RolloutBatch rejects non-finite/non-integral versions; `load_config` raises when `override_path` is provided and absent.
+- Regression test: `tests/unit/test_golden_core_atomicity.py` plus existing `tests/v3` and config loader tests.
+- Applicability: all vectorized env adapters and config entrypoints.
+- Reusable principle: compute new state transactionally; mutate only after all validation. Never use floating-point comparisons as validation for non-finite values—check `isfinite` explicitly.
