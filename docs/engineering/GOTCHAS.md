@@ -188,3 +188,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_dqn_controls.py`, existing DQN tests.
 - Applicability: all off-policy target networks and batched action selectors.
 - Reusable principle: scheduling keyed to worker-local counters drifts under concurrency—use a global monotonic version. Vectorize exploration as per-row randomness, not one global coin flip.
+
+### GOTCHA-016 — MicroRTS GAE also must process T transitions and emit metrics
+- ID / SHA / Issues: GOTCHA-016 / baseline `292420a` / R2-026
+- Invariant: MicroRTS GAE covers all transitions, bootstraps explicit next observations (legacy rows treat final as terminal), clips ratio exponents for stability, and writes `policy_loss/value_loss/entropy/gradient_norm` to `trainer_metrics`; grads align with `trainable_parameters`.
+- Reproduction: `tests/unit/test_golden_microrts_gae.py` failed baseline: `model_dict['trainer_metrics']` was absent and loop excluded last transition (`returns[-1]=0`), so `value_loss` did not match independent `(1+gamma*lam*100,100)` golden.
+- Root cause: copied PPO loop range `range(len_samples-1)` with trailing zero return, and no metrics assignment; agent sample layout had no explicit `next_observation/terminated/truncated`.
+- Rejected hypotheses: masked log-prob handling (already fixed in R2-017 and preserved via floor clamp); reward tensor shape (flattened scalar matches).
+- Fix: extended MicroRTS sample layout `[state, action, reward, mask, done, log_prob, version, terminated, truncated, next_observation, behavior_version]`; calculator computes next values on explicit next observations (or shifted states for legacy), `compute_gae_tensors` over all T, ratio exponent clamp, grads over `trainable_parameters`, and full trainer metrics.
+- Regression test: `tests/unit/test_golden_microrts_gae.py`, existing masked categorical/config tests.
+- Applicability: MicroRTS PPO and multi-lane masked policies; any legacy sample batch compatibility.
+- Reusable principle: keep all-transition GAE in one shared helper so each algorithm cannot reintroduce the trailing-zero bug; assert metrics exist because missing metrics hide training failure.
