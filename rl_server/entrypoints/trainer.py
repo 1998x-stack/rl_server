@@ -44,6 +44,14 @@ class RedisTrainer:
         experiences, sample_version = self.exps_cache.pop_exps()
         if experiences is None:
             return False
+        receipt = getattr(self.exps_cache, 'last_exps_receipt', None)
+        if isinstance(receipt, dict) and receipt.get('message_id'):
+            try:
+                if self.exps_cache.is_processed('exps', receipt['message_id']):
+                    self.exps_cache.ack_receipt(receipt)
+                    return False
+            except Exception:
+                self.log.exception('exps dedup check failed')
         gradients, _ = self.calculator.generate_grads(
             experiences, {'TRAIN_VERSION': self.model_version}
         )
@@ -52,6 +60,9 @@ class RedisTrainer:
                 gradient, self.model_version, sample_version
             ):
                 raise RuntimeError('Unable to publish gradients')
+        if isinstance(receipt, dict) and receipt.get('message_id'):
+            self.exps_cache.mark_processed('exps', receipt['message_id'])
+            self.exps_cache.ack_receipt(receipt)
         return True
 
     def run(self):

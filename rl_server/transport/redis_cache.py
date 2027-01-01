@@ -3,20 +3,35 @@
 """
 import io
 import re
+import uuid
 import torch
 import redis
 import zlib
-import pickle
 import torch.nn as nn
 from typing import Any, Dict, List
 
 from rl_server.transport.serialization import (
     deserialize_gradients,
+    safe_dumps,
+    safe_loads,
     serialize_gradients,
 )
 from rl_server.utils.logging import Log
 import time as _time
 import functools
+
+
+class RedisTransportError(RuntimeError):
+    """Transport-level or payload error, distinct from an empty queue."""
+
+
+class PayloadTooLargeError(ValueError):
+    """Message exceeds the configured bounded payload limit."""
+
+
+DISABLED_OR_DEFAULT_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
+WATCH_MAX_RETRIES = 8
+DEFAULT_VISIBILITY_TIMEOUT = 60.0
 
 
 def _retry(max_retries=3, base_delay=1.0):
@@ -67,7 +82,9 @@ def _retry(max_retries=3, base_delay=1.0):
 class RedisCache:
     """训练协调用的 Redis 键空间约定与序列化存取。
 
-    使用 pickle + zlib 存储张量与 Python 对象；关键名以类属性形式集中定义。
+    使用严格、带版本的 pickle-free 载荷（``safe_dumps``）；模型快照使用
+    ``torch.load(..., weights_only=True)``。消费采用 POP 到 processing list +
+    显式 ACK，崩溃后可回收；同时保留稳定 message_id 用于去重与观测。
     """
 
     version_name = 'version'
@@ -88,7 +105,9 @@ class RedisCache:
 
         Args:
             log: 日志封装。
-            redis_config: 需含 ``ip``、``port``、``db``、``pw``，可选 ``pool_size``。
+            redis_config: 需含 ``ip``、``port``、``db``、``pw``，可选
+                ``pool_size`` / ``socket_timeout`` / ``socket_connect_timeout`` /
+                ``max_message_bytes`` / ``visibility_timeout``。
 
         Raises:
             ConnectionError: ``ping`` 失败时。
@@ -98,16 +117,21 @@ class RedisCache:
         self.namespace = str(redis_config.get('namespace', '')).strip()
         if self.namespace and not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', self.namespace):
             raise ValueError("Invalid Redis run namespace")
-        pool_size = int(redis_config.get('pool_size', 10))
+        self.max_message_bytes = int(redis_config.get(
+            'max_message_bytes', DISABLED_OR_DEFAULT_MAX_MESSAGE_BYTES))
+        if self.max_message_bytes < 1024:
+            raise ValueError("max_message_bytes must be >= 1024")
+        self.visibility_timeout = float(redis_config.get(
+            'visibility_timeout', DEFAULT_VISIBILITY_TIMEOUT))
         self.pool = redis.ConnectionPool(
             host=redis_config['ip'],
             port=redis_config['port'],
             db=redis_config['db'],
             password=redis_config['pw'],
-            max_connections=pool_size,
-            socket_connect_timeout=5,
-            socket_timeout=10,
-            health_check_interval=30,
+            max_connections=int(redis_config.get('pool_size', 10)),
+            socket_connect_timeout=float(redis_config.get('socket_connect_timeout', 5)),
+            socket_timeout=float(redis_config.get('socket_timeout', 10)),
+            health_check_interval=int(redis_config.get('health_check_interval', 30)),
         )
         self.conn = redis.Redis(connection_pool=self.pool)
 
@@ -117,11 +141,27 @@ class RedisCache:
 
         self._pop_exps_timeouts = 0
         self._pop_grads_timeouts = 0
+        self.last_exps_receipt = None
+        self.last_grads_receipt = None
 
     def _key(self, name: str) -> str:
         """Scope every key to a run; legacy unscoped instances still work."""
         namespace = getattr(self, 'namespace', self.redis_config.get('namespace', ''))
         return f"{namespace}:{name}" if namespace else name
+
+    def _run_id(self) -> str:
+        namespace = getattr(self, 'namespace', self.redis_config.get('namespace', ''))
+        return str(namespace) if namespace else 'default'
+
+    def _max_payload(self) -> int:
+        return int(getattr(self, 'max_message_bytes',
+                           self.redis_config.get('max_message_bytes',
+                                                 DISABLED_OR_DEFAULT_MAX_MESSAGE_BYTES)))
+
+    def _visibility_timeout(self) -> float:
+        return float(getattr(self, 'visibility_timeout',
+                             self.redis_config.get('visibility_timeout',
+                                                   DEFAULT_VISIBILITY_TIMEOUT)))
 
     def _safe_llen(self, name: str) -> str:
         """读取队列深度用于诊断日志；失败时返回 ``?`` 而不是抛异常。"""
@@ -134,20 +174,29 @@ class RedisCache:
         """析构时关闭连接（忽略异常）。"""
         conn = getattr(self, 'conn', None)
         if conn is not None:
-            conn.close()
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _reconnect(self):
-        """关闭旧连接并按配置重建单连接客户端（无连接池）。"""
+        """按原配置重建连接池与客户端（保留池大小和 socket 超时配置）。"""
         try:
             self.conn.close()
         except Exception:
             pass
-        self.conn = redis.Redis(
-            host=self.redis_config['ip'],
-            port=self.redis_config['port'],
-            db=self.redis_config['db'],
-            password=self.redis_config['pw']
+        cfg = self.redis_config
+        self.pool = redis.ConnectionPool(
+            host=cfg['ip'],
+            port=cfg['port'],
+            db=cfg['db'],
+            password=cfg['pw'],
+            max_connections=int(cfg.get('pool_size', 10)),
+            socket_connect_timeout=float(cfg.get('socket_connect_timeout', 5)),
+            socket_timeout=float(cfg.get('socket_timeout', 10)),
+            health_check_interval=int(cfg.get('health_check_interval', 30)),
         )
+        self.conn = redis.Redis(connection_pool=self.pool)
 
     def health_check(self) -> bool:
         """对当前客户端执行 ``PING``。
@@ -168,17 +217,14 @@ class RedisCache:
             self.sample_version_name, self.sample_model_name, self.grads_name,
             'train_snapshot',
         )
-        return self.conn.delete(*(self._key(name) for name in names))
+        keys = [self._key(name) for name in names]
+        for queue_key in (self._key(self.exps_name), self._key(self.grads_name)):
+            keys.extend([queue_key + ':processing', queue_key + ':inflight',
+                         queue_key + ':deadletter'])
+        return self.conn.delete(*keys)
 
     def set_exit_flag(self, exit_flag: bool):
-        """写入全局退出标志，供远程 worker 轮询。
-
-        Args:
-            exit_flag: ``True`` 表示请求停止。
-
-        Returns:
-            成功返回 ``True``，异常时返回 ``False``。
-        """
+        """写入全局退出标志，供远程 worker 轮询。"""
         try:
             self.conn.set(self._key(RedisCache.exit_flag_name), int(exit_flag))
             return True
@@ -187,17 +233,12 @@ class RedisCache:
             return False
 
     def get_exit_flag(self):
-        """读取退出标志。
-
-        Returns:
-            已设置时为 ``0`` 或 ``1`` 的整数；未设置时为 ``None``；异常时为 ``None``。
-        """
+        """读取退出标志。"""
         try:
             exit_flag = self.conn.get(self._key(RedisCache.exit_flag_name))
             if exit_flag is not None:
                 return int(exit_flag)
-            else:
-                return None
+            return None
         except Exception:
             self.log.exception("get_exit_flag failed")
             return None
@@ -226,17 +267,12 @@ class RedisCache:
             return False
 
     def get_train_version(self):
-        """读取当前 Redis 中的训练版本号。
-
-        Returns:
-            整数版本或 ``None``（未设置或出错）。
-        """
+        """读取当前 Redis 中的训练版本号。"""
         try:
             version = self.conn.get(self._key(RedisCache.train_version_name))
             if version is not None:
                 return int(version)
-            else:
-                return None
+            return None
         except Exception:
             self.log.exception("get_train_version failed")
             return None
@@ -247,7 +283,6 @@ class RedisCache:
             payload = self.conn.get(self._key('train_snapshot'))
             if payload is None:
                 return None
-            # redis 可能返回 bytes 或 str（decode_responses=True），统一成 bytes 再解压。
             raw = payload.encode() if isinstance(payload, str) else payload
             snapshot = torch.load(
                 io.BytesIO(zlib.decompress(raw)), map_location='cpu', weights_only=True
@@ -267,130 +302,315 @@ class RedisCache:
         """Backward-compatible boolean model loader using safe snapshots."""
         return self.get_train_snapshot(model) is not None
 
+    @staticmethod
+    def _bounded_push(conn, key: str, payload: bytes, max_queue_size,
+                      max_watch_retries: int = WATCH_MAX_RETRIES) -> bool:
+        """Push with optional capacity bound and bounded optimistic retries."""
+        if max_queue_size is None:
+            conn.lpush(key, payload)
+            return True
+        if max_queue_size < 1:
+            raise ValueError('max_queue_size must be positive')
+        last_error = None
+        for _ in range(max_watch_retries):
+            try:
+                with conn.pipeline() as pipe:
+                    pipe.watch(key)
+                    if pipe.llen(key) >= max_queue_size:
+                        pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.lpush(key, payload)
+                    pipe.execute()
+                    return True
+            except redis.WatchError as exc:
+                last_error = exc
+                continue
+        raise RedisTransportError(
+            f"bounded push contention retries exhausted after {max_watch_retries}: {last_error}"
+        )
+
+    def _encode_envelope(self, kind: str, fields: dict) -> bytes:
+        envelope = {
+            'schema_version': 2,
+            'run_id': self._run_id(),
+            'message_id': uuid.uuid4().hex,
+            'enqueued_at': _time.time(),
+            'kind': kind,
+        }
+        envelope.update(fields)
+        payload = safe_dumps(envelope)
+        limit = self._max_payload()
+        if len(payload) > limit:
+            raise PayloadTooLargeError(
+                f"{kind} payload {len(payload)} bytes exceeds limit {limit}")
+        return payload
+
+    def _decode_envelope(self, raw: bytes, expected_kind: str) -> dict:
+        if len(raw) > self._max_payload():
+            raise RedisTransportError("payload exceeds configured maximum size")
+        try:
+            envelope = safe_loads(raw)
+        except Exception as exc:
+            raise RedisTransportError(f"unsafe or corrupt {expected_kind} payload: {exc}") from exc
+        if not isinstance(envelope, dict):
+            raise RedisTransportError(f"{expected_kind} envelope must be a dict")
+        if envelope.get('schema_version') != 2:
+            raise RedisTransportError("unsupported envelope schema_version")
+        if envelope.get('kind') != expected_kind:
+            raise RedisTransportError(f"envelope kind mismatch: {envelope.get('kind')}")
+        run_id = envelope.get('run_id')
+        if run_id != self._run_id():
+            raise RedisTransportError(
+                f"envelope run_id={run_id!r} != expected run_id={self._run_id()!r}")
+        message_id = envelope.get('message_id')
+        if not isinstance(message_id, str) or not message_id:
+            raise RedisTransportError("missing stable message_id")
+        return envelope
+
+    def _reliable_pop(self, queue_name: str, expected_kind: str, timeout: int = 5):
+        """Atomically move one message to processing; returns receipt or None."""
+        key = self._key(queue_name)
+        processing_key = key + ':processing'
+        claim_key = key + ':inflight'
+        try:
+            raw = self.conn.brpoplpush(key, processing_key, timeout=timeout)
+        except redis.ConnectionError:
+            raise
+        except Exception as exc:
+            self.log.exception(f"pop {queue_name} failed")
+            raise RedisTransportError(f"pop {queue_name} failed: {exc}") from exc
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            raw = raw.encode()
+        try:
+            envelope = self._decode_envelope(raw, expected_kind)
+        except Exception:
+            # Quarantine corrupt/unsafe payloads instead of repeatedly retrying.
+            try:
+                self.conn.lrem(processing_key, 1, raw)
+                self.conn.lpush(key + ':deadletter', raw)
+            except Exception:
+                self.log.exception(f"deadletter {queue_name} failed")
+            self.log.exception(f"invalid {queue_name} payload quarantined")
+            raise
+        message_id = envelope['message_id']
+        try:
+            self.conn.hset(claim_key, message_id, _time.time())
+        except Exception:
+            self.log.exception(f"record inflight claim failed queue={queue_name}")
+        return {
+            'queue_name': queue_name,
+            'kind': expected_kind,
+            'raw': raw,
+            'envelope': envelope,
+            'message_id': message_id,
+            'queue_key': key,
+            'processing_key': processing_key,
+            'claim_key': claim_key,
+        }
+
+    def ack_receipt(self, receipt) -> bool:
+        """Acknowledge a message: remove from processing list and clear claim."""
+        if not isinstance(receipt, dict):
+            return False
+        raw = receipt.get('raw')
+        try:
+            if raw is not None:
+                self.conn.lrem(receipt['processing_key'], 0, raw)
+            self.conn.hdel(receipt['claim_key'], receipt['message_id'])
+            return True
+        except Exception:
+            self.log.exception(f"ack failed queue={receipt.get('queue_name')} "
+                               f"message_id={receipt.get('message_id')}")
+            return False
+
+    def nack_receipt(self, receipt) -> bool:
+        """Return an unacknowledged message to the pending queue."""
+        if not isinstance(receipt, dict):
+            return False
+        raw = receipt.get('raw')
+        try:
+            if raw is not None:
+                self.conn.lrem(receipt['processing_key'], 0, raw)
+                self.conn.lpush(receipt['queue_key'], raw)
+            self.conn.hdel(receipt['claim_key'], receipt['message_id'])
+            return True
+        except Exception:
+            self.log.exception(f"nack failed queue={receipt.get('queue_name')}")
+            return False
+
+    def ack_exps(self, receipt=None) -> bool:
+        receipt = receipt if isinstance(receipt, dict) else self.last_exps_receipt
+        ok = self.ack_receipt(receipt)
+        if ok and receipt is self.last_exps_receipt:
+            self.last_exps_receipt = None
+        return ok
+
+    def ack_grads(self, receipt=None) -> bool:
+        receipt = receipt if isinstance(receipt, dict) else self.last_grads_receipt
+        ok = self.ack_receipt(receipt)
+        if ok and receipt is self.last_grads_receipt:
+            self.last_grads_receipt = None
+        return ok
+
+    def recover_stale(self, queue_name: str, visibility_timeout=None) -> int:
+        """Requeue processing-list messages whose claim is older than visibility timeout."""
+        timeout = (self._visibility_timeout() if visibility_timeout is None
+                   else float(visibility_timeout))
+        key = self._key(queue_name)
+        processing_key = key + ':processing'
+        claim_key = key + ':inflight'
+        try:
+            items = self.conn.lrange(processing_key, 0, -1)
+        except Exception as exc:
+            self.log.exception(f"recover_stale read failed queue={queue_name}")
+            raise RedisTransportError(str(exc)) from exc
+        now = _time.time()
+        recovered = 0
+        for raw in items:
+            if isinstance(raw, str):
+                raw = raw.encode()
+            try:
+                envelope = safe_loads(raw)
+                message_id = envelope.get('message_id')
+            except Exception:
+                continue
+            try:
+                claimed = self.conn.hget(claim_key, message_id) if message_id else None
+            except Exception:
+                self.log.exception(f"recover_stale claim read failed queue={queue_name}")
+                continue
+            claimed_at = float(claimed) if claimed is not None else 0.0
+            if now - claimed_at >= timeout:
+                try:
+                    self.conn.lrem(processing_key, 0, raw)
+                    self.conn.lpush(key, raw)
+                    if message_id:
+                        self.conn.hdel(claim_key, message_id)
+                    recovered += 1
+                except Exception:
+                    self.log.exception(f"recover_stale requeue failed queue={queue_name}")
+        if recovered:
+            self.log.warning_throttled(
+                f"recover_stale_{queue_name}",
+                f"recovered {recovered} stale in-flight messages queue={queue_name}",
+                interval=30,
+            )
+        return recovered
+
+    def _seen_key(self, queue_name: str, message_id: str) -> str:
+        return self._key(queue_name) + ':seen:' + str(message_id)
+
+    def is_processed(self, queue_name: str, message_id: str) -> bool:
+        try:
+            return bool(self.conn.exists(self._seen_key(queue_name, message_id)))
+        except Exception:
+            self.log.exception("is_processed failed")
+            return False
+
+    def mark_processed(self, queue_name: str, message_id: str, ttl: int = 86400) -> bool:
+        try:
+            self.conn.set(self._seen_key(queue_name, message_id), 1, ex=max(1, int(ttl)))
+            return True
+        except Exception:
+            self.log.exception("mark_processed failed")
+            return False
+
     @_retry()
     def push_exps(self, exps: List, sample_version: int, max_queue_size: int | None = None):
-        """将一批经验与采样时版本号左压入列表（供 Trainer 侧 ``brpop``）。
-
-        Args:
-            exps: 经验数据列表。
-            sample_version: 采样时对应的模型版本。
-
-        Returns:
-            成功返回 ``True``，否则 ``False``。
-        """
+        """Push an experience batch with stable identity and bounded capacity."""
         try:
-            payload_dict: Dict[str, Any] = {}
-            payload_dict['exps'] = exps
-            payload_dict['sample_version'] = sample_version
-            payload = zlib.compress(pickle.dumps(payload_dict, protocol=pickle.HIGHEST_PROTOCOL))
-            key = self._key(RedisCache.exps_name)
-            if max_queue_size is None:
-                self.conn.lpush(key, payload)
-                return True
-            if max_queue_size < 1:
-                raise ValueError('max_queue_size must be positive')
-            with self.conn.pipeline() as pipe:
-                while True:
-                    try:
-                        pipe.watch(key)
-                        if pipe.llen(key) >= max_queue_size:
-                            pipe.unwatch()
-                            return False
-                        pipe.multi()
-                        pipe.lpush(key, payload)
-                        pipe.execute()
-                        return True
-                    except redis.WatchError:
-                        continue
-        except redis.ConnectionError:
+            payload = self._encode_envelope('exps', {
+                'exps': exps,
+                'sample_version': int(sample_version),
+            })
+            return self._bounded_push(
+                self.conn, self._key(RedisCache.exps_name), payload, max_queue_size)
+        except (redis.ConnectionError, PayloadTooLargeError):
             raise
         except Exception:
             self.log.exception("push_exps failed")
             return False
 
-    def pop_exps(self):
-        """阻塞式从经验列表右端弹出一条（超时 5 秒）。
-
-        Returns:
-            ``(exps, sample_version)``；无数据或超时/错误时为 ``(None, None)``。
-        """
+    def pop_exps(self, timeout: int = 5):
+        """Blocking reliable pop: moves message to processing, returns payload."""
         try:
-            exps_info = self.conn.brpop(self._key(RedisCache.exps_name), timeout=5)
-            if exps_info is None:
-                self._pop_exps_timeouts += 1
-                # 空队列是常态：限流输出并带上累计次数与队列深度。
-                self.log.info_throttled(
-                    "pop_exps_timeout",
-                    f"pop_exps empty timeouts={self._pop_exps_timeouts} "
-                    f"queue_len={self._safe_llen(RedisCache.exps_name)}",
-                    interval=60,
-                )
-                return None, None
-            if self._pop_exps_timeouts:
-                self.log.log_info(
-                    f"pop_exps resumed after {self._pop_exps_timeouts} empty polls"
-                )
-                self._pop_exps_timeouts = 0
-            exps_info = zlib.decompress(exps_info[1])
-            exps_info = pickle.loads(exps_info)
-            return exps_info['exps'], exps_info['sample_version']
-        except Exception:
-            # 与“队列为空”区分开：以前反序列化/连接故障和空数据一样静默返回 None。
-            self.log.exception("pop_exps failed")
+            receipt = self._reliable_pop(RedisCache.exps_name, 'exps', timeout=timeout)
+        except RedisTransportError:
+            raise
+        if receipt is None:
+            self._pop_exps_timeouts = getattr(self, '_pop_exps_timeouts', 0) + 1
+            self.log.info_throttled(
+                "pop_exps_timeout",
+                f"pop_exps empty timeouts={self._pop_exps_timeouts} "
+                f"queue_len={self._safe_llen(RedisCache.exps_name)}",
+                interval=60,
+            )
             return None, None
+        if getattr(self, '_pop_exps_timeouts', 0):
+            self.log.log_info(
+                f"pop_exps resumed after {self._pop_exps_timeouts} empty polls")
+            self._pop_exps_timeouts = 0
+        self.last_exps_receipt = receipt
+        envelope = receipt['envelope']
+        if 'exps' not in envelope or 'sample_version' not in envelope:
+            raise RedisTransportError("exps envelope missing required fields")
+        if type(envelope['sample_version']) is not int:
+            raise RedisTransportError("exps sample_version must be int")
+        return envelope['exps'], envelope['sample_version']
 
     @_retry()
-    def push_grads(self, grads: List, grads_version: int, sample_version: int):
-        """将梯度列表与版本信息左压入梯度队列。
-
-        Args:
-            grads: 梯度数据结构（通常为张量或嵌套列表）。
-            grads_version: 训练侧版本。
-            sample_version: 产生该梯度的采样版本。
-
-        Returns:
-            成功返回 ``True``，否则 ``False``。
-        """
+    def push_grads(self, grads: List, grads_version: int, sample_version: int,
+                   max_queue_size: int | None = None):
+        """Push a gradient batch with retryable ConnectionError and bounded capacity."""
         try:
-            grads_payload: Dict[str, Any] = {}
-            grads_payload['grads'] = serialize_gradients(grads)  # numpy 优化序列化
-            grads_payload['grads_version'] = grads_version
-            grads_payload['sample_version'] = sample_version
-            compressed = zlib.compress(
-                pickle.dumps(grads_payload, protocol=pickle.HIGHEST_PROTOCOL)
-            )
-            self.conn.lpush(self._key(RedisCache.grads_name), compressed)
-            return True
+            if type(grads_version) is not int or type(sample_version) is not int:
+                raise RedisTransportError("grads/sample version must be int")
+            payload = self._encode_envelope('grads', {
+                'grads': serialize_gradients(grads),
+                'grads_version': int(grads_version),
+                'sample_version': int(sample_version),
+            })
+            return self._bounded_push(
+                self.conn, self._key(RedisCache.grads_name), payload, max_queue_size)
+        except (redis.ConnectionError, PayloadTooLargeError, RedisTransportError):
+            raise
         except Exception:
             self.log.exception("push_grads failed")
             return False
 
-    def pop_grads(self):
-        """阻塞式从梯度队列右端弹出一条（超时 5 秒）。
-
-        Returns:
-            ``(grads, grads_version, sample_version)``；无数据或失败时为三元 ``None``。
-        """
+    def pop_grads(self, timeout: int = 5):
+        """Blocking reliable pop for gradients (processing + explicit ACK)."""
         try:
-            grads_info = self.conn.brpop(self._key(RedisCache.grads_name), timeout=5)
-            if grads_info is None:
-                self._pop_grads_timeouts += 1
-                self.log.info_throttled(
-                    "pop_grads_timeout",
-                    f"pop_grads empty timeouts={self._pop_grads_timeouts} "
-                    f"queue_len={self._safe_llen(RedisCache.grads_name)}",
-                    interval=60,
-                )
-                return None, None, None
-            if self._pop_grads_timeouts:
-                self.log.log_info(
-                    f"pop_grads resumed after {self._pop_grads_timeouts} empty polls"
-                )
-                self._pop_grads_timeouts = 0
-            grads_info = zlib.decompress(grads_info[1])
-            grads_info = pickle.loads(grads_info)
-            grads_info['grads'] = deserialize_gradients(grads_info['grads'])  # numpy 反序列化
-            return grads_info['grads'], grads_info['grads_version'], grads_info['sample_version']
-        except Exception:
-            self.log.exception("pop_grads failed")
+            receipt = self._reliable_pop(RedisCache.grads_name, 'grads', timeout=timeout)
+        except RedisTransportError:
+            raise
+        if receipt is None:
+            self._pop_grads_timeouts = getattr(self, '_pop_grads_timeouts', 0) + 1
+            self.log.info_throttled(
+                "pop_grads_timeout",
+                f"pop_grads empty timeouts={self._pop_grads_timeouts} "
+                f"queue_len={self._safe_llen(RedisCache.grads_name)}",
+                interval=60,
+            )
             return None, None, None
+        if getattr(self, '_pop_grads_timeouts', 0):
+            self.log.log_info(
+                f"pop_grads resumed after {self._pop_grads_timeouts} empty polls")
+            self._pop_grads_timeouts = 0
+        self.last_grads_receipt = receipt
+        envelope = receipt['envelope']
+        try:
+            grads = deserialize_gradients(envelope['grads'])
+            grads_version = envelope['grads_version']
+            sample_version = envelope['sample_version']
+            if type(grads_version) is not int or type(sample_version) is not int:
+                raise ValueError("version fields must be int")
+        except Exception as exc:
+            self.log.exception("pop_grads payload decode failed")
+            self.ack_receipt(receipt)
+            self.last_grads_receipt = None
+            raise RedisTransportError(f"invalid grads payload: {exc}") from exc
+        return grads, grads_version, sample_version

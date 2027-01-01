@@ -80,6 +80,13 @@ def main():
         max_gradient_lag=max_gradient_lag,
         log=grads_log
     )
+    try:
+        recovered = aggregator.grads_redis.recover_stale('grads')
+        if recovered:
+            grads_log.warning(
+                f"recovered {recovered} stale in-flight gradient messages on startup")
+    except Exception:
+        grads_log.exception("startup stale gradient recovery failed")
 
     aggregator.run()
 

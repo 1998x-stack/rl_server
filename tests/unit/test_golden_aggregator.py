@@ -165,3 +165,54 @@ def test_repeated_loop_errors_escalate_instead_of_spinning():
         with pytest.raises(RuntimeError, match="loop failures"):
             agg.run()
     assert agg.log.error.called
+
+
+def test_aggregator_acks_after_publish_and_drops_duplicate_delivery():
+    import fakeredis
+    from rl_server.transport.redis_cache import RedisCache
+
+    cache = RedisCache.__new__(RedisCache)
+    cache.log = MagicMock()
+    cache.namespace = "run"
+    cache.redis_config = {"ip": "localhost", "port": 6379, "db": 0, "pw": "",
+                          "namespace": "run"}
+    cache.max_message_bytes = 1024 * 1024
+    cache.visibility_timeout = 60.0
+    cache.conn = fakeredis.FakeRedis()
+    cache._pop_exps_timeouts = 0
+    cache._pop_grads_timeouts = 0
+    cache.last_exps_receipt = None
+    cache.last_grads_receipt = None
+
+    net = torch.nn.Linear(4, 2)
+    grads = _grads_for(net)
+    assert cache.push_grads(grads, 0, 0, max_queue_size=5)
+
+    agg = _make_agg(batch_update_count=1, max_lag=0, net=net)
+    agg.grads_net.update_state = MagicMock()
+    agg.grads_redis = cache
+    checks = iter([False, False, False, True])
+    with patch("rl_server.workers.grads_aggregator.should_exit", side_effect=checks), \
+         patch("rl_server.workers.grads_aggregator.save_model", return_value="/tmp/x.td"):
+        agg.run()
+
+    receipt = cache.last_grads_receipt
+    assert isinstance(receipt, dict)
+    message_id = receipt["message_id"]
+    assert cache.conn.llen("run:grads") == 0
+    assert cache.conn.llen("run:grads:processing") == 0
+    assert cache.is_processed("grads", message_id) is True
+    assert agg.current_train_version == 1
+
+    # Duplicate redelivery of the same message must not apply a second update.
+    cache.conn.lpush("run:grads", receipt["raw"])
+    agg2 = _make_agg(batch_update_count=1, max_lag=0, net=net)
+    agg2.grads_net.update_state = MagicMock()
+    agg2.grads_redis = cache
+    checks2 = iter([False, False, True])
+    with patch("rl_server.workers.grads_aggregator.should_exit", side_effect=checks2), \
+         patch("rl_server.workers.grads_aggregator.save_model", return_value="/tmp/x.td"):
+        agg2.run()
+    assert agg2.grads_net.update_state.call_count == 0
+    assert cache.conn.llen("run:grads") == 0
+    assert cache.conn.llen("run:grads:processing") == 0

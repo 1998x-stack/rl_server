@@ -219,6 +219,21 @@ class GradsAggregator:
         del self.model_redis
         del self.grads_redis
 
+    def _last_receipt(self):
+        receipt = getattr(self.grads_redis, 'last_grads_receipt', None)
+        return receipt if isinstance(receipt, dict) else None
+
+    def _ack_receipts(self, receipts, mark_processed=False):
+        for receipt in receipts:
+            try:
+                message_id = receipt.get('message_id')
+                if mark_processed and message_id:
+                    self.grads_redis.mark_processed('grads', message_id)
+                self.grads_redis.ack_receipt(receipt)
+            except Exception:
+                self.log.exception(
+                    f"grad receipt ack failed message_id={receipt.get('message_id')}")
+
     def run(self):
         """主循环：聚合梯度、更新模型、响应 ``should_exit()`` 时保存并设置退出标志。"""
         self.log.log_info(
@@ -238,6 +253,7 @@ class GradsAggregator:
         shutdown_started = False
         consecutive_failures = 0
         max_failures = max(1, int(getattr(self, 'max_consecutive_failures', 3)))
+        pending_receipts = []
         fatal_error = None
 
         while True:
@@ -268,6 +284,8 @@ class GradsAggregator:
                         grads_count = 0
                         stats['updates'] += 1
                         consecutive_failures = 0
+                        self._ack_receipts(pending_receipts, mark_processed=True)
+                        pending_receipts = []
                         self._report_progress(stats, reasons, started)
                     else:
                         self.log.info_throttled(
@@ -293,6 +311,7 @@ class GradsAggregator:
                         stats['failed_updates'] += 1
                         grads_buffer = None
                         grads_count = 0
+                        pending_receipts = []
                         consecutive_failures += 1
                         if consecutive_failures >= max_failures:
                             self.log.error(
@@ -309,14 +328,32 @@ class GradsAggregator:
                     consecutive_failures = 0
                 else:
                     grads_item, grads_version, sample_version = self.grads_redis.pop_grads()
+                    receipt = self._last_receipt()
 
                     if grads_item is not None:
+                        if receipt is not None:
+                            message_id = receipt.get('message_id')
+                            try:
+                                if message_id and self.grads_redis.is_processed(
+                                        'grads', message_id):
+                                    self._ack_receipts([receipt])
+                                    self.log.info_throttled(
+                                        'duplicate_grad_batch',
+                                        f"duplicate gradient batch dropped "
+                                        f"message_id={message_id}",
+                                        interval=30,
+                                    )
+                                    continue
+                            except Exception:
+                                self.log.exception("grad dedup check failed")
                         reason = self._rejection_reason(grads_item, grads_version)
                         if reason is not None:
                             stats['rejected'] += 1
                             self.rejected_gradients = stats['rejected']
                             self.rejected_reasons[reason] += 1
                             reasons[reason] += 1
+                            if receipt is not None:
+                                self._ack_receipts([receipt])
                             self._report_progress(stats, reasons, started)
                             continue
                         if grads_buffer is None:
@@ -341,6 +378,8 @@ class GradsAggregator:
                                 )
                                 grads_buffer = None
                                 grads_count = 0
+                                self._ack_receipts(pending_receipts)
+                                pending_receipts = []
                                 stats['rejected'] += 1
                                 self.rejected_gradients = stats['rejected']
                                 self.rejected_reasons['accumulation_overflow'] += 1
@@ -349,6 +388,8 @@ class GradsAggregator:
                                 continue
                         stats['accepted'] += 1
                         grads_count += 1
+                        if receipt is not None:
+                            pending_receipts.append(receipt)
 
             except Exception:
                 self.log.exception("gradient aggregation loop")
