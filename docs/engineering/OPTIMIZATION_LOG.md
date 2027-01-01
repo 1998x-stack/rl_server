@@ -132,3 +132,44 @@ unless an explicit justified decision is recorded below.
 - Before: 0.6381 +/- 0.0106 ms/call (spread 1.7%)
 - After: 0.3018 +/- 0.0062 ms/call (spread 2.0%)
 - Result: **KEEP** — 2.11x faster (52.7% latency reduction).
+
+## End-to-end result after optimizations 1–4
+
+Command:
+`CUDA_VISIBLE_DEVICES="" python3 scripts/run_checks.py e2e --envs DQNGymClassic --seconds 10 --run-dir .checks/v3_e2e_after4`
+
+- Result: `status=passed`, exit 0, **64 versions** (baseline 54), accepted=65
+  (one accepted batch pending at signal), rejected=0, reject_pct=0.0,
+  queue_grads=0, sample_lag=60, arrival_lag_p95=11, q_loss=0.01481,
+  grad_norm=2.966, **versions_per_sec=6.75** (baseline 5.78; **+16.8%**),
+  shutdown_s=2.67, graceful exit 0, 0 errors/warnings/worker deaths/semaphore
+  leaks.
+- Quality metrics vs `eval/baseline.json`: reject_pct 0.0 <= 0.9, sample_lag 60
+  (limit 200), arrival_lag_p95 11 (limit 100), grad_norm 2.966 (limit 29.62),
+  q_loss 0.01481 (healthy, baseline trend 0.0157->0.01536). No regression.
+- Evidence: `.state/evidence/v3/e2e_after4_run.log`,
+  `.checks/v3_e2e_after4/` (local run artifact; summary/log copied below).
+
+## Final microbenchmark summary (5 repeats, CPU, 1 thread)
+
+Command:
+`CUDA_VISIBLE_DEVICES="" python3 scripts/bench_core.py --repeats 5 --json-out .state/evidence/v3/bench_final.json`
+
+Evidence: `.state/evidence/v3/bench_final.json`, `.state/evidence/v3/bench_final.log`.
+
+| Benchmark | Baseline mean ms | Final mean ms | Speedup | Spread (final) |
+| --- | --- | --- | --- | --- |
+| `trajectory_v3_gae` | 1.9089 | 0.6197 | 3.08x | 0.7% |
+| `ppo_gae_tensors` | 5.8617 | 2.2016 | 2.66x | 1.7% |
+| `replay_sample_transitions` | 0.6381 | 0.2977 | 2.14x | 3.6% |
+| `optimizer_atomic_update` | 1.2760 | 0.7037 | 1.81x | 0.9% |
+| `redis_safe_dumps` (unchanged) | 0.5723 | 0.5683 | 1.00x | 0.7% |
+| `redis_safe_loads` (unchanged) | 0.2403 | 0.2406 | 1.00x | 0.5% |
+| `vector_transition_step` (unchanged) | 0.0637 | 0.0632 | 1.01x | 0.6% |
+| `dqn_policy_forward` (unchanged) | 0.0658 | 0.0668 | 0.99x | 0.8% |
+| `gradient_batch_validation` (unchanged) | 0.0281 | 0.0266 | 1.06x | 1.2% |
+
+`redis_safe_dumps` is dominated by zlib compression (~0.46 ms of 0.57 ms);
+changing compression level/format would alter wire size/compatibility and was
+not accepted. `vector_transition_step` is mostly uuid4/copy overhead (~0.06 ms)
+and `dqn_policy_forward` is already tiny; no change attempted there.
