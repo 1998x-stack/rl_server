@@ -2,6 +2,7 @@
 """梯度聚合服务：从 Redis 拉取梯度、累加并更新模型，再广播到模型 Redis。
 """
 import collections
+import copy
 
 import numpy as np
 import time
@@ -59,12 +60,24 @@ class GradsAggregator:
 
         self.grads_net = create_net(env_name)
 
-        self.current_train_version = load_model(
+        loaded_version = load_model(
             self.grads_net, f"{model_prefix}_{env_name}"
         )
-        if self.current_train_version is None:
+        if loaded_version is None:
             self.log.log_info("No existing model data, starting fresh training")
             self.current_train_version = 0
+        else:
+            # Legacy checkpoints stored the version as a string; normalize at
+            # the boundary so version arithmetic and the gradient contract never
+            # compare int with str.
+            if isinstance(loaded_version, bool):
+                raise ValueError("Invalid checkpoint version type: bool")
+            if not isinstance(loaded_version, int):
+                try:
+                    loaded_version = int(str(loaded_version))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid checkpoint version: {loaded_version!r}") from exc
+            self.current_train_version = loaded_version
 
         self.grads_redis = RedisCache(self.log, grads_redis_config)
         # Never flush shared Redis storage when a worker starts.
@@ -110,10 +123,22 @@ class GradsAggregator:
 
     def _shutdown(self, saved_version, stats):
         """一次性关闭：每一步单独兜底，任何失败都不再重入关闭流程。"""
+        def _save():
+            path = save_model(
+                self.grads_net, f"{self.model_prefix}_{self.env_name}", str(saved_version))
+            if not path:
+                raise RuntimeError(
+                    f"checkpoint save failed prefix={self.model_prefix}_{self.env_name} "
+                    f"version={saved_version}")
+            return path
+
+        def _set_exit():
+            if not self.model_redis.set_exit_flag(1):
+                raise RuntimeError("set_exit_flag failed")
+
         steps = (
-            ("save_model", lambda: save_model(
-                self.grads_net, f"{self.model_prefix}_{self.env_name}", str(saved_version))),
-            ("set_exit_flag", lambda: self.model_redis.set_exit_flag(1)),
+            ("save_model", _save),
+            ("set_exit_flag", _set_exit),
             ("close_redis", self._close_redis),
         )
         for name, action in steps:
@@ -126,7 +151,68 @@ class GradsAggregator:
             'updates': stats['updates'],
             'accepted': stats['accepted'],
             'rejected': stats['rejected'],
+            'failed_updates': stats.get('failed_updates', 0),
         })
+
+    def _snapshot_training_state(self):
+        """Snapshot model weights and cached optimizer state for rollback."""
+        state = {k: v.detach().cpu().clone()
+                 for k, v in self.grads_net.state_dict().items()}
+        opt_states = {}
+        cache = getattr(self.grads_net, '_rl_optimizers', None)
+        if isinstance(cache, dict):
+            for name, entry in cache.items():
+                try:
+                    fingerprint, optimizer = entry
+                    opt_states[name] = (fingerprint, copy.deepcopy(optimizer.state_dict()))
+                except Exception:
+                    continue
+        return state, opt_states
+
+    def _restore_training_state(self, snapshot):
+        """Best-effort rollback after a failed update (fail closed on failure)."""
+        state, opt_states = snapshot
+        try:
+            self.grads_net.load_state_dict(state)
+        except Exception:
+            self.log.exception("restore model state failed")
+        cache = getattr(self.grads_net, '_rl_optimizers', None)
+        if isinstance(cache, dict):
+            for name in list(cache.keys()):
+                if name not in opt_states:
+                    cache.pop(name, None)
+            for name, (fingerprint, state_dict) in opt_states.items():
+                entry = cache.get(name)
+                if entry is None:
+                    continue
+                try:
+                    stored_fp, optimizer = entry
+                    if stored_fp == fingerprint:
+                        optimizer.load_state_dict(state_dict)
+                except Exception:
+                    self.log.exception(f"restore optimizer state failed name={name}")
+                    cache.pop(name, None)
+
+    def _parameters_finite(self) -> bool:
+        try:
+            return all(bool(np.isfinite(p.detach().cpu().numpy()).all())
+                       for p in self.grads_net.parameters())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _buffer_finite(grads_buffer) -> bool:
+        if grads_buffer is None:
+            return False
+        for grad in grads_buffer:
+            if grad is None:
+                return False
+            try:
+                if not bool(np.isfinite(np.asarray(grad)).all()):
+                    return False
+            except Exception:
+                return False
+        return True
 
     def _close_redis(self):
         """释放两个 Redis 连接（析构登录 INFO，避免关闭阶段刷屏）。"""
@@ -146,10 +232,13 @@ class GradsAggregator:
         grads_buffer = None
         grads_count = 0
         pending_version = None
-        stats = {'accepted': 0, 'updates': 0, 'rejected': 0}
+        stats = {'accepted': 0, 'updates': 0, 'rejected': 0, 'failed_updates': 0}
         reasons = collections.Counter()
         started = time.time()
         shutdown_started = False
+        consecutive_failures = 0
+        max_failures = max(1, int(getattr(self, 'max_consecutive_failures', 3)))
+        fatal_error = None
 
         while True:
             try:
@@ -157,9 +246,11 @@ class GradsAggregator:
                     shutdown_started = True
                     self.log.log_info(
                         f"shutdown requested version={self.current_train_version} "
-                        f"pending={pending_version} accepted={stats['accepted']} rejected={stats['rejected']}"
+                        f"pending={pending_version} accepted={stats['accepted']} "
+                        f"rejected={stats['rejected']}"
                     )
-                    self._shutdown(pending_version or self.current_train_version, stats)
+                    # Never checkpoint an unpublished pending version as committed.
+                    self._shutdown(self.current_train_version, stats)
                     break
 
                 if pending_version is not None:
@@ -176,6 +267,7 @@ class GradsAggregator:
                         grads_buffer = None
                         grads_count = 0
                         stats['updates'] += 1
+                        consecutive_failures = 0
                         self._report_progress(stats, reasons, started)
                     else:
                         self.log.info_throttled(
@@ -185,8 +277,36 @@ class GradsAggregator:
                         )
                         time.sleep(1)
                 elif grads_count >= self.batch_update_count:
-                    pending_version = self.current_train_version + 1
-                    self.grads_net.update_state(pending_version, grads_buffer)
+                    next_version = self.current_train_version + 1
+                    snapshot = self._snapshot_training_state()
+                    try:
+                        self.grads_net.update_state(next_version, grads_buffer)
+                        if not self._parameters_finite():
+                            raise FloatingPointError(
+                                "optimizer update produced non-finite parameters")
+                    except Exception:
+                        self._restore_training_state(snapshot)
+                        self.log.exception(
+                            f"gradient update failed version={next_version} "
+                            f"current_version={self.current_train_version}"
+                        )
+                        stats['failed_updates'] += 1
+                        grads_buffer = None
+                        grads_count = 0
+                        consecutive_failures += 1
+                        if consecutive_failures >= max_failures:
+                            self.log.error(
+                                f"aborting: repeated gradient update failures "
+                                f"count={consecutive_failures} version={self.current_train_version}"
+                            )
+                            self._shutdown(self.current_train_version, stats)
+                            fatal_error = RuntimeError(
+                                "gradient aggregation aborted after repeated update failures")
+                            break
+                        continue
+                    # Only after a successful finite update does a pending version exist.
+                    pending_version = next_version
+                    consecutive_failures = 0
                 else:
                     grads_item, grads_version, sample_version = self.grads_redis.pop_grads()
 
@@ -199,15 +319,52 @@ class GradsAggregator:
                             reasons[reason] += 1
                             self._report_progress(stats, reasons, started)
                             continue
+                        if grads_buffer is None:
+                            grads_buffer = [np.array(g, copy=True) for g in grads_item]
+                            if not self._buffer_finite(grads_buffer):
+                                self.log.error(
+                                    f"gradient accumulation non-finite; discarding "
+                                    f"version={self.current_train_version}"
+                                )
+                                grads_buffer = None
+                                stats['rejected'] += 1
+                                reasons['accumulation_overflow'] += 1
+                                continue
+                        else:
+                            with np.errstate(over='ignore', invalid='ignore'):
+                                for target_grad, grad in zip(grads_buffer, grads_item):
+                                    target_grad += grad
+                            if not self._buffer_finite(grads_buffer):
+                                self.log.error(
+                                    f"gradient accumulation overflow; discarding buffer "
+                                    f"version={self.current_train_version}"
+                                )
+                                grads_buffer = None
+                                grads_count = 0
+                                stats['rejected'] += 1
+                                self.rejected_gradients = stats['rejected']
+                                self.rejected_reasons['accumulation_overflow'] += 1
+                                reasons['accumulation_overflow'] += 1
+                                self._report_progress(stats, reasons, started)
+                                continue
                         stats['accepted'] += 1
                         grads_count += 1
-                        if grads_buffer is None:
-                            grads_buffer = grads_item
-                        else:
-                            for target_grad, grad in zip(grads_buffer, grads_item):
-                                target_grad += grad
 
             except Exception:
                 self.log.exception("gradient aggregation loop")
+                consecutive_failures += 1
+                if consecutive_failures >= max_failures:
+                    self.log.error(
+                        f"aborting: repeated gradient aggregation loop failures "
+                        f"count={consecutive_failures} version={self.current_train_version}"
+                    )
+                    if not shutdown_started:
+                        shutdown_started = True
+                        self._shutdown(self.current_train_version, stats)
+                    fatal_error = RuntimeError(
+                        "gradient aggregation aborted after repeated loop failures")
+                    break
 
         self.log.log_info("Gradient aggregation server exited")
+        if fatal_error is not None:
+            raise fatal_error
