@@ -11,6 +11,8 @@ from types import SimpleNamespace
 from rl_server.core.base import AlgoBaseNet, layer_init
 from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
 
+ALGORITHM_REVISION = "dqn-classic-v2"
+
 TRAIN_ENVS = {
     'CartPole': SimpleNamespace(**{
         'ENV_NAME': "CartPole-v1",

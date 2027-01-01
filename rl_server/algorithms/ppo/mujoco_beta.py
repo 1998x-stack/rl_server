@@ -17,6 +17,8 @@ from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_pa
 from rl_server.core.ppo_utils import compute_gae_tensors, parse_transition_samples, safe_log_ratio
 from rl_server.core.noisy import NoisyLinear, GradCoef
 
+ALGORITHM_REVISION = "ppo-beta-v2"
+
 TRAIN_ENVS = {
     'Swimmer': SimpleNamespace(**{
         'ENV_NAME': "Swimmer-v4",
@@ -422,7 +424,7 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
         pg_loss3 = self.get_pg_loss(ratio3, t_advantages)  # mixed (default)
         pg_loss4 = (pg_loss1 + pg_loss2) / 2               # avg discrete+prod
 
-        loss_type = self.train_config.get('PPO_LOSS_TYPE', 'mixed')
+        loss_type = self.train_config.get('PPO_LOSS_TYPE', 'prod')
         pg_loss_map = {
             'discrete': pg_loss1,
             'prod': pg_loss2,

@@ -265,3 +265,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_mujoco_env_selection.py`, PPO/SAC smoke/unit tests.
 - Applicability: all MuJoCo algorithms and experiment scripts.
 - Reusable principle: environment identity is configuration that must be explicit, validated, and consistent with network/config dimensions.
+
+### GOTCHA-023 — Failure paths must nack/recover, restore flags, and preserve exception context
+- ID / SHA / Issues: GOTCHA-023 / baseline `6047f30` / R2-051, R2-052, R2-053
+- Invariant: (a) RedisTrainer returns failed experience messages via `nack_receipt`, calls `recover_stale('exps')` at startup and periodically, and forwards `queues.len_grads_queue` as `push_grads(max_queue_size=...)`; (b) SAC/TD3 restore critic `requires_grad` in `finally` even when actor loss is non-finite; (c) every algorithm exposes a distinct explicit `ALGORITHM_REVISION`; (d) `_retry` logs the final failure inside the active `except` block; (e) optional Redis/transport YAML keys plumb through `build_connection_config`; (f) PPO missing-key fallback matches default `prod`; (g) aggregator acks the first non-finite branch too.
+- Reproduction: independent review + `tests/unit/test_golden_review_fixes.py` failed baseline: exceptions left exps in `processing`/`inflight` forever; grads queue push had no max size; non-finite actor loss left critics frozen; 6/7 revisions returned `r1`; retry log saw no active exception; optional knobs dropped; first non-finite gradient didn't ack receipt.
+- Root cause: success-path-only cleanup, dead config fields, implicit defaults, and logging outside exception scope.
+- Rejected hypotheses: "stale recovery only needs grads" (exps consume path has same failure); "critic flags recover on next batch" (frozen flags change trainable_parameters length and poison every later batch); "r1 is fine for compatibility" (SAC/TD3 checkpoint schemas changed and expected_revision cannot detect old state).
+- Fix: try/except nack in `RedisTrainer.run_once`, startup + periodic `recover_stale_exps`, bounded push via config; try/finally around critic freeze; explicit revisions `dqn-classic-v2/dqn-atari-v2/ppo-normal-v2/ppo-beta-v2/microrts-v2/sac-v2` (TD3 `td3-v2`); `build_connection_config` shared by sample/trainer/grads; retry log inside except; PPO fallback `prod`; first-nonfinite ack.
+- Regression test: `tests/unit/test_golden_review_fixes.py` plus `test_redis_trainer.py`, golden SAC/TD3/PPO/checkpoint suites; full pytest 377 passed.
+- Applicability: distributed trainer/aggregator failure paths, SAC/TD3 calculator exceptions, checkpoint compatibility, entrypoint config parsing.
+- Reusable principle: every state transition needs a failure-path inverse; exception handlers must restore invariant flags; config plumbing and compatibility identifiers must be explicit and tested, not assumed.

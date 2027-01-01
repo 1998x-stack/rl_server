@@ -12,6 +12,8 @@ from rl_server.core.optim import assign_gradients, default_device, get_cached_ad
 from rl_server.core.buffers import Experience, ExperienceBuffer
 from rl_server.core.ppo_utils import parse_dqn_samples
 
+ALGORITHM_REVISION = "dqn-atari-v2"
+
 TRAIN_ENVS = {
     'Pong': SimpleNamespace(**{
         'ENV_NAME': "ALE/Pong-v5",

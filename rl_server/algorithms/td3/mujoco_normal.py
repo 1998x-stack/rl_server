@@ -439,14 +439,16 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
                              + list(self.calculate_net.q2_value.parameters()))
             for param in critic_params:
                 param.requires_grad_(False)
-            pi = self.calculate_net.mu(t_states)
-            actor_q = self.calculate_net.q1_value(torch.cat((t_states, pi), -1))
-            actor_loss = -actor_q.mean() / self.repeat_time
-            if not bool(torch.isfinite(actor_loss).all()):
-                raise FloatingPointError("TD3 actor_loss is non-finite")
-            actor_loss.backward()
-            for param in critic_params:
-                param.requires_grad_(True)
+            try:
+                pi = self.calculate_net.mu(t_states)
+                actor_q = self.calculate_net.q1_value(torch.cat((t_states, pi), -1))
+                actor_loss = -actor_q.mean() / self.repeat_time
+                if not bool(torch.isfinite(actor_loss).all()):
+                    raise FloatingPointError("TD3 actor_loss is non-finite")
+                actor_loss.backward()
+            finally:
+                for param in critic_params:
+                    param.requires_grad_(True)
 
             q_loss_value += float(q_loss.item())
             actor_loss_value += float(actor_loss.item())

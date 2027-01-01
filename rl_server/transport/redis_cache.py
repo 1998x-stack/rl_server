@@ -32,6 +32,28 @@ class PayloadTooLargeError(ValueError):
 DISABLED_OR_DEFAULT_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 WATCH_MAX_RETRIES = 8
 DEFAULT_VISIBILITY_TIMEOUT = 60.0
+OPTIONAL_REDIS_CONFIG_KEYS = (
+    'max_message_bytes', 'visibility_timeout', 'pool_size',
+    'socket_timeout', 'socket_connect_timeout',
+    'lease_ttl_ms', 'heartbeat_interval', 'stall_timeout',
+    'heartbeat_ttl_seconds',
+)
+
+
+def build_connection_config(section: Dict, default_db: int = 0) -> Dict:
+    """Build RedisCache config from YAML section, preserving optional knobs."""
+    section = section or {}
+    cfg = {
+        'ip': section.get('host', 'localhost'),
+        'port': str(section.get('port', 6379)),
+        'db': str(section.get('db', default_db)),
+        'pw': section.get('password', ''),
+        'namespace': section.get('namespace', ''),
+    }
+    for key in OPTIONAL_REDIS_CONFIG_KEYS:
+        if key in section and section[key] is not None:
+            cfg[key] = section[key]
+    return cfg
 
 
 def _retry(max_retries=3, base_delay=1.0):
@@ -73,7 +95,10 @@ def _retry(max_retries=3, base_delay=1.0):
                             self.conn.ping()
                         except Exception:
                             self._reconnect()
-            self.log.exception(f"Redis write failed op={func.__name__} attempts={max_retries}")
+                    else:
+                        # Must log inside the active except block so traceback/type are preserved.
+                        self.log.exception(
+                            f"Redis write failed op={func.__name__} attempts={max_retries}")
             raise last_exception
         return wrapper
     return decorator

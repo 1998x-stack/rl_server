@@ -20,6 +20,8 @@ from rl_server.core.noisy import NoisyLinear
 from rl_server.core.buffers import Experience, ExperienceBuffer
 from rl_server.core.ppo_utils import parse_sac_transition_samples
 
+ALGORITHM_REVISION = "sac-v2"
+
 TRAIN_ENVS = {
     'Swimmer': SimpleNamespace(**{
         'ENV_NAME': "Swimmer-v4",
@@ -536,22 +538,22 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
                 list(self.calculate_net.q2_value.parameters())
             for param in critic_params:
                 param.requires_grad_(False)
+            try:
+                dists = self.calculate_net.get_distributions(t_states)
+                raw_actions = dists.rsample()
+                pi_actions = torch.tanh(raw_actions)
+                # tanh 压缩后的 log-prob 需要雅可比修正，否则策略梯度有偏。
+                log_prob = dists.log_prob(raw_actions) - torch.log(1.0 - pi_actions.pow(2) + 1e-6)
+                log_prob = log_prob.sum(dim=-1, keepdim=True)
 
-            dists = self.calculate_net.get_distributions(t_states)
-            raw_actions = dists.rsample()
-            pi_actions = torch.tanh(raw_actions)
-            # tanh 压缩后的 log-prob 需要雅可比修正，否则策略梯度有偏。
-            log_prob = dists.log_prob(raw_actions) - torch.log(1.0 - pi_actions.pow(2) + 1e-6)
-            log_prob = log_prob.sum(dim=-1, keepdim=True)
-
-            q1_pi, q2_pi = self.calculate_net.get_q_values(t_states, pi_actions)
-            actor_loss = (alpha * log_prob - torch.min(q1_pi, q2_pi)).mean() / REPEAT_TIME
-            if not bool(torch.isfinite(actor_loss).all()):
-                raise FloatingPointError("SAC actor_loss is non-finite")
-            actor_loss.backward()
-
-            for param in critic_params:
-                param.requires_grad_(True)
+                q1_pi, q2_pi = self.calculate_net.get_q_values(t_states, pi_actions)
+                actor_loss = (alpha * log_prob - torch.min(q1_pi, q2_pi)).mean() / REPEAT_TIME
+                if not bool(torch.isfinite(actor_loss).all()):
+                    raise FloatingPointError("SAC actor_loss is non-finite")
+                actor_loss.backward()
+            finally:
+                for param in critic_params:
+                    param.requires_grad_(True)
 
             # ---- 温度：向目标熵 -act_dim 靠近 ----
             alpha_loss = -(self.calculate_net.log_alpha * (log_prob + target_entropy).detach()).mean()

@@ -19,6 +19,8 @@ from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_pa
 from rl_server.core.ppo_utils import compute_gae_tensors, parse_transition_samples, safe_log_ratio
 from rl_server.core.noisy import NoisyLinear
 
+ALGORITHM_REVISION = "ppo-normal-v2"
+
 TRAIN_ENVS = {
     'Swimmer': SimpleNamespace(**{
         'ENV_NAME': "Swimmer-v4",
@@ -134,9 +136,9 @@ TRAIN_CONFIG['VLAUE_COEF'] = 4
 TRAIN_CONFIG['IS_CLIP_VALUE_LOSS'] = False
 TRAIN_CONFIG['LEARNING_RATE'] = 2.5e-4
 # Ablation: which ratio/pg_loss variant to use for final policy gradient
-# 'mixed' (default): ratio3 = (ratio1+ratio2)/2, the original PPO clipped objective
+# 'mixed': ratio3 = (ratio1+ratio2)/2, the original PPO clipped objective
 # 'discrete': ratio1 = exp(log_prob_new - log_prob_old) per action dim
-# 'prod': ratio2 = exp(sum(log_prob_new) - sum(log_prob_old)) joint product
+# 'prod' (default): ratio2 = exp(sum(log_prob_new) - sum(log_prob_old)) joint product
 # 'avg_discrete_prod': pg_loss4 = (pg_loss1 + pg_loss2) / 2, average of discrete and prod ratios
 TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'prod'
 
@@ -400,7 +402,7 @@ class MujocoNormalCalculate(AlgoBaseCalculate):
         pg_loss3 = self.get_pg_loss(ratio3, t_advantages)  # mixed (default)
         pg_loss4 = (pg_loss1 + pg_loss2) / 2               # avg discrete+prod
 
-        loss_type = self.train_config.get('PPO_LOSS_TYPE', 'mixed')
+        loss_type = self.train_config.get('PPO_LOSS_TYPE', 'prod')
         pg_loss_map = {
             'discrete': pg_loss1,
             'prod': pg_loss2,

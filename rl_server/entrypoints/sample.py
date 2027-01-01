@@ -9,7 +9,7 @@ from rl_server.utils.process import setup_seed, setup_signal_handlers, should_ex
 from rl_server.config.loader import load_config
 from rl_server.config.schema import validate_config
 from rl_server.algorithms import create_net, create_agent
-from rl_server.transport.redis_cache import RedisCache
+from rl_server.transport.redis_cache import RedisCache, build_connection_config
 
 EXIT_SIGNAL = "signal"
 EXIT_REDIS = "redis_exit_flag"
@@ -86,20 +86,8 @@ def main():
     env_name = args.env_name or config.get('training', {}).get('env_name', 'DQNGymClassic')
 
     redis_cfg = config.get('redis', {})
-    model_redis_config = {
-        'ip': redis_cfg.get('model', {}).get('host', 'localhost'),
-        'port': str(redis_cfg.get('model', {}).get('port', 6379)),
-        'db': str(redis_cfg.get('model', {}).get('db', 0)),
-        'pw': redis_cfg.get('model', {}).get('password', ''),
-        'namespace': redis_cfg.get('model', {}).get('namespace', ''),
-    }
-    exps_redis_config = {
-        'ip': redis_cfg.get('exps', {}).get('host', 'localhost'),
-        'port': str(redis_cfg.get('exps', {}).get('port', 6379)),
-        'db': str(redis_cfg.get('exps', {}).get('db', 1)),
-        'pw': redis_cfg.get('exps', {}).get('password', ''),
-        'namespace': redis_cfg.get('exps', {}).get('namespace', ''),
-    }
+    model_redis_config = build_connection_config(redis_cfg.get('model', {}), default_db=0)
+    exps_redis_config = build_connection_config(redis_cfg.get('exps', {}), default_db=1)
 
     max_queue_size = config.get('queues', {}).get('len_sample_queue', 1000)
     if max_queue_size <= 0:

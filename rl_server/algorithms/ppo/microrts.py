@@ -17,6 +17,8 @@ from rl_server.core.optim import assign_gradients, trainable_parameters, validat
 from rl_server.core.ppo_utils import compute_gae_tensors
 
 # Training parameters
+ALGORITHM_REVISION = "microrts-v2"
+
 TRAIN_CONFIG = dict()
 TRAIN_CONFIG['GAE_LAMBDA'] = 0.95
 TRAIN_CONFIG['GAMMA'] = 0.99

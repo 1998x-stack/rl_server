@@ -493,8 +493,13 @@ class GradsAggregator:
                                     f"version={self.current_train_version}"
                                 )
                                 grads_buffer = None
+                                if receipt is not None:
+                                    self._ack_receipts([receipt])
                                 stats['rejected'] += 1
+                                self.rejected_gradients = stats['rejected']
+                                self.rejected_reasons['accumulation_overflow'] += 1
                                 reasons['accumulation_overflow'] += 1
+                                self._report_progress(stats, reasons, started)
                                 continue
                         else:
                             with np.errstate(over='ignore', invalid='ignore'):
