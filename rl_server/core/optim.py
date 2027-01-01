@@ -46,7 +46,17 @@ def assign_gradients(params: Sequence[torch.nn.Parameter], grads: Sequence) -> i
     if len(params) != len(grads):
         raise ValueError(f"gradient count {len(grads)} != parameter count {len(params)}")
     for param, grad in zip(params, grads):
-        param.grad = torch.as_tensor(np.asarray(grad), dtype=torch.float32).clone()
+        if isinstance(grad, torch.Tensor):
+            tensor = grad.detach().to(device=param.device, dtype=param.dtype).clone()
+        else:
+            tensor = torch.as_tensor(
+                np.asarray(grad), dtype=param.dtype, device=param.device
+            ).clone()
+        if tuple(tensor.shape) != tuple(param.shape):
+            raise ValueError(
+                f"gradient shape {tuple(tensor.shape)} != parameter shape {tuple(param.shape)}"
+            )
+        param.grad = tensor
     return len(params)
 
 

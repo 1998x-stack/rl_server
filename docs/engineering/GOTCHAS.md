@@ -100,3 +100,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_core_atomicity.py` plus existing `tests/v3` and config loader tests.
 - Applicability: all vectorized env adapters and config entrypoints.
 - Reusable principle: compute new state transactionally; mutate only after all validation. Never use floating-point comparisons as validation for non-finite values—check `isfinite` explicitly.
+
+### GOTCHA-008 — Prevalidate checkpoints before mutation; preserve parameter dtype/device in gradients
+- ID / SHA / Issues: GOTCHA-008 / baseline `1908890` / R2-015, R2-016
+- Invariant: a failed checkpoint load leaves every live parameter byte-identical; `assign_gradients` produces gradients with exactly the target parameter's dtype/device and rejects shape mismatches.
+- Reproduction: `tests/unit/test_golden_checkpoint_optim.py` failed 3 cases: `assign_gradients` on a float64 parameter moved float32 grad and PyTorch 2.10 rejected dtype; shape mismatch not checked; incompatible checkpoint mutated `0.weight` to ones (`sum=4`) before returning `None`.
+- Root cause: `torch.as_tensor(np.asarray(grad), dtype=torch.float32)` hardcoded float32; `load_state_dict(strict=True)` copies compatible keys sequentially before raising on a later shape mismatch, and no prevalidation/backup existed.
+- Rejected hypotheses: rollback not needed because `load_state_dict` is atomic (false in PyTorch); dtype mismatch benign (PyTorch now errors for float64 target).
+- Fix: cast gradients to `param.dtype` on `param.device`, validate shape; `load_model` prevalidates tensor/shape compatibility for all keys and snapshots/restores state on unexpected failure before logging and returning `None`.
+- Regression test: `tests/unit/test_golden_checkpoint_optim.py`, existing checkpoint/checkpoint-compat tests.
+- Applicability: all model loads, legacy partial compatibility loads, gradient assignment across mixed precision/CPU-GPU.
+- Reusable principle: validate every field that can fail before mutating live state; snapshot when an external library's bulk load may not be atomic. Never hardcode a dtype when the target parameter carries its own contract.

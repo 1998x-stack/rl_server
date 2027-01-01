@@ -72,25 +72,51 @@ def load_model(
         return None
     try:
         checkpoint = torch.load(file_path, map_location=map_location or 'cpu', weights_only=True)
-        if 'state_dict' not in checkpoint or 'version' not in checkpoint:
+        if not isinstance(checkpoint, dict) or 'state_dict' not in checkpoint or 'version' not in checkpoint:
             raise ValueError("Invalid checkpoint format")
+        state = checkpoint['state_dict']
+        if not isinstance(state, dict):
+            raise ValueError("Invalid checkpoint state_dict")
+
+        # Validate every compatible key's shape before touching live parameters;
+        # torch.load_state_dict copies keys in order and otherwise leaves a
+        # partially mutated model when a later key fails.
+        current = model.state_dict()
+        for key, value in state.items():
+            if key in current:
+                if not isinstance(value, torch.Tensor):
+                    raise ValueError(f"checkpoint value for key={key} is not a tensor")
+                if tuple(value.shape) != tuple(current[key].shape):
+                    raise ValueError(
+                        f"checkpoint shape mismatch key={key} "
+                        f"expected={tuple(current[key].shape)} got={tuple(value.shape)}"
+                    )
+        backup = {k: v.detach().clone() for k, v in current.items()}
         try:
-            model.load_state_dict(checkpoint['state_dict'])
-            setattr(model, '_checkpoint_missing_keys', [])
-        except RuntimeError as mismatch:
-            # 网络结构新增参数（例如 SAC 的 log_alpha）后，旧检查点会缺键。
-            # 这里降级为非严格加载并明确记录，而不是让整个训练起不来。
-            result = model.load_state_dict(checkpoint['state_dict'], strict=False)
-            missing = list(getattr(result, 'missing_keys', []) or [])
-            unexpected = list(getattr(result, 'unexpected_keys', []) or [])
-            setattr(model, '_checkpoint_missing_keys', missing)
-            _log().warning(
-                f"checkpoint loaded partially path={file_path} version={checkpoint['version']} "
-                f"missing_keys={missing} unexpected_keys={unexpected} "
-                f"reason={type(mismatch).__name__}"
-            )
+            try:
+                model.load_state_dict(state)
+                setattr(model, '_checkpoint_missing_keys', [])
+            except RuntimeError as mismatch:
+                # 网络结构新增参数（例如 SAC 的 log_alpha）后，旧检查点会缺键。
+                # 形状已预校验，这里降级为非严格加载并明确记录。
+                result = model.load_state_dict(state, strict=False)
+                missing = list(getattr(result, 'missing_keys', []) or [])
+                unexpected = list(getattr(result, 'unexpected_keys', []) or [])
+                setattr(model, '_checkpoint_missing_keys', missing)
+                _log().warning(
+                    f"checkpoint loaded partially path={file_path} version={checkpoint['version']} "
+                    f"missing_keys={missing} unexpected_keys={unexpected} "
+                    f"reason={type(mismatch).__name__}"
+                )
+        except Exception:
+            # Defensive rollback if any unexpected failure occurred mid-load.
+            try:
+                model.load_state_dict(backup)
+            except Exception:
+                _log().error(f"checkpoint rollback failed path={file_path}")
+            raise
         return checkpoint['version']
-    except (IOError, RuntimeError, ValueError, pickle.UnpicklingError) as e:
+    except Exception as e:
         # 以前只 print 到 stdout：save/load 失败在日志文件里完全不可见。
         _log().error(f"checkpoint load failed path={file_path} error={type(e).__name__}:{e}")
         return None
