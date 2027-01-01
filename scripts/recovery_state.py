@@ -388,7 +388,7 @@ def sync_status(conn) -> dict:
     issues = [dict(r) for r in conn.execute(
         "SELECT id,title,severity,priority,area,status,commit_sha FROM issues ORDER BY id"
     )]
-    counts = {}
+    counts: dict[str, int] = {}
     for issue in issues:
         counts[issue["status"]] = counts.get(issue["status"], 0) + 1
     gates = {r["name"]: {"status": r["status"], "evidence": r["evidence"],

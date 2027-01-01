@@ -13,12 +13,13 @@ import os
 import pathlib
 import sys
 import types
+from typing import Any
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-RESULTS = []
+RESULTS: list[dict[str, Any]] = []
 
 
 def record(issue_id: str, name: str, reproduced: bool, detail: str) -> None:

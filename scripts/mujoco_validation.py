@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -17,6 +18,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -39,18 +41,19 @@ def _git(*args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=str(ROOT), text=True).strip()
 
 
+_ALGO_MODULES = {
+    "ppo_normal": "rl_server.algorithms.ppo.mujoco_normal",
+    "ppo_beta": "rl_server.algorithms.ppo.mujoco_beta",
+    "sac": "rl_server.algorithms.sac.mujoco_normal",
+    "td3": "rl_server.algorithms.td3.mujoco_normal",
+}
+
+
 def _load_module(algo: str):
-    if algo == "ppo_normal":
-        from rl_server.algorithms.ppo import mujoco_normal as mod
-    elif algo == "ppo_beta":
-        from rl_server.algorithms.ppo import mujoco_beta as mod
-    elif algo == "sac":
-        from rl_server.algorithms.sac import mujoco_normal as mod
-    elif algo == "td3":
-        from rl_server.algorithms.td3 import mujoco_normal as mod
-    else:
+    module_path = _ALGO_MODULES.get(algo)
+    if module_path is None:
         raise ValueError(f"unknown algo {algo}")
-    return mod
+    return importlib.import_module(module_path)
 
 
 def _env_id(mod, env_name: str) -> str:
@@ -256,7 +259,7 @@ def run_train(args) -> dict:
     eval_seeds = [args.eval_seed_base + i for i in range(args.eval_episodes)]
     pre = _evaluate_policy(net, env_id, eval_seeds, max_steps=args.eval_max_steps)
     random_base = _evaluate_random(env_id, eval_seeds, max_steps=args.eval_max_steps)
-    model_dict = {"TRAIN_VERSION": 0, "is_exit": False}
+    model_dict: dict[str, Any] = {"TRAIN_VERSION": 0, "is_exit": False}
     version = 0
     steps_done = 0
     updates = 0
@@ -272,7 +275,7 @@ def run_train(args) -> dict:
             break
         total_grads = None
         grad_count = 0
-        metrics = {}
+        metrics: dict[str, Any] = {}
         for traj in exp_batches:
             grads_list, _ = calc.generate_grads(traj, model_dict)
             metrics = dict(model_dict.get("trainer_metrics", {}))
@@ -287,7 +290,7 @@ def run_train(args) -> dict:
                             total_grads[j] += np.asarray(g, dtype=np.float64)
         if total_grads is None or grad_count == 0:
             raise RuntimeError("no gradients produced")
-        avg_grads = []
+        avg_grads: list[Any] = []
         grad_sq = 0.0
         for g in total_grads:
             if g is None:

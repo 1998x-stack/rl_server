@@ -7,6 +7,7 @@ import random
 import hashlib
 import tempfile
 import threading
+from typing import Optional
 import numpy as np
 import torch
 import torch.multiprocessing as mp
@@ -46,7 +47,7 @@ def get_run_seed() -> int:
         return int.from_bytes(hashlib.sha256(raw.encode('utf-8')).digest()[:4], 'big') & 0x7fffffff
 
 
-def derive_worker_seed(role: str, worker_id: int = 0, run_seed: int = None) -> int:
+def derive_worker_seed(role: str, worker_id: int = 0, run_seed: Optional[int] = None) -> int:
     """Derive independent deterministic seed from (run_seed, role, worker_id)."""
     if run_seed is None:
         run_seed = get_run_seed()
@@ -54,7 +55,7 @@ def derive_worker_seed(role: str, worker_id: int = 0, run_seed: int = None) -> i
     return int.from_bytes(hashlib.sha256(payload).digest()[:4], 'big') & 0x7fffffff
 
 
-def setup_seed(seed: int = None):
+def setup_seed(seed: Optional[int] = None):
     """固定 Python、NumPy、PyTorch 及 CUDA 的随机种子，并启用 cudnn 确定性模式。
 
     Args:

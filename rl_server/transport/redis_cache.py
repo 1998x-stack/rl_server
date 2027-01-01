@@ -8,7 +8,7 @@ import torch
 import redis
 import zlib
 import torch.nn as nn
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from rl_server.transport.serialization import (
     deserialize_gradients,
@@ -168,6 +168,7 @@ class RedisCache:
         self._pop_grads_timeouts = 0
         self.last_exps_receipt = None
         self.last_grads_receipt = None
+        self.last_publish_error: Optional[str] = None
 
     def _key(self, name: str) -> str:
         """Scope every key to a run; legacy unscoped instances still work."""
@@ -248,7 +249,7 @@ class RedisCache:
                          queue_key + ':deadletter'])
         return self.conn.delete(*keys)
 
-    def set_heartbeat(self, payload: Dict, ttl_seconds: int = 60, owner: str = None) -> bool:
+    def set_heartbeat(self, payload: Dict, ttl_seconds: int = 60, owner: Optional[str] = None) -> bool:
         """Publish an expiring structured heartbeat (safe payload)."""
         key = self._key(f"aggregator_heartbeat:{owner}" if owner else "aggregator_heartbeat")
         try:
@@ -258,7 +259,7 @@ class RedisCache:
             self.log.exception("set_heartbeat failed")
             return False
 
-    def get_heartbeat(self, owner: str = None):
+    def get_heartbeat(self, owner: Optional[str] = None):
         """Read heartbeat payload, or None if missing/expired/corrupt."""
         key = self._key(f"aggregator_heartbeat:{owner}" if owner else "aggregator_heartbeat")
         try:

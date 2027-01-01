@@ -61,7 +61,8 @@ def _encode_value(value: Any) -> Any:
 def _decode_value(value: Any) -> Any:
     if isinstance(value, dict):
         if value.get("__rl_torch__") is True:
-            dtype = _TORCH_DTYPES.get(value.get("dtype"))
+            dtype_name = value.get("dtype")
+            dtype = _TORCH_DTYPES.get(dtype_name) if isinstance(dtype_name, str) else None
             if dtype is None:
                 raise ValueError(f"unsupported saved tensor dtype: {value.get('dtype')}")
             data = value.get("data")
