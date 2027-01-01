@@ -208,11 +208,11 @@ def restore_resume_state(model: torch.nn.Module, resume_state: dict,
             optimizer = getattr(model, "train_optim", None)
             if not isinstance(optimizer, torch.optim.Optimizer):
                 optimizer = torch.optim.Adam(params, lr=float(entry.get("lr", 1e-3)))
-                model.train_optim = optimizer
+                setattr(model, "train_optim", optimizer)
             optimizer.load_state_dict(decoded)
         else:
-            optimizer = get_cached_adam(model, name, params, float(entry.get("lr", 1e-3)))
-            optimizer.load_state_dict(decoded)
+            cached = get_cached_adam(model, name, params, float(entry.get("lr", 1e-3)))
+            cached.load_state_dict(decoded)
     if restore_rng and resume_state.get("rng_state") is not None:
         rng_state = _decode_value(resume_state["rng_state"])
         restore_rng_state(rng_state)

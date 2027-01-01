@@ -62,11 +62,14 @@ def _env_id(mod, env_name: str) -> str:
     return mod.TRAIN_ENVS[env_name].ENV_NAME
 
 
-def _action_bounds(env):
+def _action_bounds(env) -> tuple[np.ndarray, np.ndarray]:
+    from gymnasium.spaces import Box
     space = env.action_space
+    if not isinstance(space, Box):
+        raise TypeError(f"expected Box action space, got {type(space).__name__}")
     low = np.broadcast_to(np.asarray(space.low, dtype=np.float32), space.shape)
     high = np.broadcast_to(np.asarray(space.high, dtype=np.float32), space.shape)
-    return low, high
+    return np.array(low), np.array(high)
 
 
 def run_e0(env_id: str, seed: int) -> dict:
@@ -74,12 +77,13 @@ def run_e0(env_id: str, seed: int) -> dict:
     env = gym.make(env_id)
     obs, info = env.reset(seed=seed)
     rng = np.random.RandomState(seed)
+    low, high = _action_bounds(env)
     steps = 0
     terminated = truncated = 0
     total = 0.0
     started = time.time()
     for _ in range(100):
-        action = rng.uniform(env.action_space.low, env.action_space.high).astype(np.float32)
+        action = np.asarray(rng.uniform(low, high), dtype=np.float32)
         obs, reward, te, tr, info = env.step(action)
         if not np.all(np.isfinite(obs)) or not math.isfinite(float(reward)):
             raise FloatingPointError("non-finite E0 transition")
@@ -93,9 +97,9 @@ def run_e0(env_id: str, seed: int) -> dict:
     result = {
         "stage": "E0", "env_id": env_id, "seed": seed,
         "obs_shape": list(np.asarray(obs).shape),
-        "action_shape": list(env.action_space.shape),
-        "action_low": float(np.min(env.action_space.low)),
-        "action_high": float(np.max(env.action_space.high)),
+        "action_shape": list(low.shape),
+        "action_low": float(np.min(low)),
+        "action_high": float(np.max(high)),
         "steps": steps, "valid": steps == 100,
         "terminated": terminated, "truncated": truncated,
         "return_100": total, "seconds": elapsed,
@@ -131,7 +135,8 @@ def run_e1(env_id: str, algo: str, env_name: str, seed: int, steps: int = 2000) 
             else:
                 out = net(state_t)
             action = out[0] if isinstance(out, tuple) else out
-            action_np = np.asarray(action.detach().cpu().numpy(), dtype=np.float32).reshape(-1)
+            action_np: np.ndarray = np.asarray(
+                action.detach().cpu().numpy(), dtype=np.float32).reshape(-1)
             action_np = np.clip(action_np, low.reshape(-1), high.reshape(-1))
             if not np.all(np.isfinite(action_np)):
                 raise FloatingPointError("non-finite E1 action")
@@ -174,7 +179,8 @@ def _evaluate_policy(net, env_id: str, seeds, max_steps: int = 1000) -> dict:
             while steps < max_steps:
                 state_t = torch.as_tensor(np.asarray(obs, dtype=np.float32)).unsqueeze(0)
                 action = net(state_t)
-                action_np = np.asarray(action.detach().cpu().numpy(), dtype=np.float32).reshape(-1)
+                action_np: np.ndarray = np.asarray(
+                    action.detach().cpu().numpy(), dtype=np.float32).reshape(-1)
                 action_np = np.clip(action_np, low, high)
                 if not np.all(np.isfinite(action_np)):
                     raise FloatingPointError("non-finite eval action")
@@ -273,7 +279,7 @@ def run_train(args) -> dict:
         exp_batches = agent.sample_multi_envs(model_dict)
         if exp_batches is None:
             break
-        total_grads = None
+        total_grads: list[Any] | None = None
         grad_count = 0
         metrics: dict[str, Any] = {}
         for traj in exp_batches:

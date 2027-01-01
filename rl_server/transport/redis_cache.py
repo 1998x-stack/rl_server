@@ -8,7 +8,7 @@ import torch
 import redis
 import zlib
 import torch.nn as nn
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 from rl_server.transport.serialization import (
     deserialize_gradients,
@@ -231,7 +231,7 @@ class RedisCache:
             成功返回 ``True``，任意异常返回 ``False``。
         """
         try:
-            return self.conn.ping()
+            return bool(cast(Any, self.conn.ping()))
         except Exception:
             return False
 
@@ -263,7 +263,7 @@ class RedisCache:
         """Read heartbeat payload, or None if missing/expired/corrupt."""
         key = self._key(f"aggregator_heartbeat:{owner}" if owner else "aggregator_heartbeat")
         try:
-            raw = self.conn.get(key)
+            raw = cast(Any, self.conn.get(key))
             if raw is None:
                 return None
             return safe_loads(raw)
@@ -307,7 +307,7 @@ class RedisCache:
             acquired = self.conn.set(lease_key, owner_id, nx=True, px=int(ttl_ms))
             if not acquired:
                 return None
-            return int(self.conn.incr(fence_key))
+            return int(cast(Any, self.conn.incr(fence_key)))
         except Exception:
             self.log.exception("acquire_publisher_lease failed")
             raise
@@ -320,7 +320,7 @@ class RedisCache:
                 with self.conn.pipeline() as pipe:
                     pipe.watch(lease_key, fence_key)
                     owner = self._text(pipe.get(lease_key))
-                    current = pipe.get(fence_key)
+                    current = cast(Any, pipe.get(fence_key))
                     if owner != owner_id or current is None or int(current) != int(token):
                         pipe.unwatch()
                         return False
@@ -343,7 +343,7 @@ class RedisCache:
                 with self.conn.pipeline() as pipe:
                     pipe.watch(lease_key, fence_key)
                     owner = self._text(pipe.get(lease_key))
-                    current = pipe.get(fence_key)
+                    current = cast(Any, pipe.get(fence_key))
                     if owner != owner_id or current is None or int(current) != int(token):
                         pipe.unwatch()
                         return False
@@ -382,7 +382,7 @@ class RedisCache:
                         with self.conn.pipeline() as pipe:
                             pipe.watch(lease_key, fence_key)
                             owner = self._text(pipe.get(lease_key))
-                            current = pipe.get(fence_key)
+                            current = cast(Any, pipe.get(fence_key))
                             if (owner != lease_owner or current is None
                                     or int(current) != int(fencing_token)):
                                 pipe.unwatch()
@@ -428,7 +428,7 @@ class RedisCache:
     def get_train_snapshot(self, model: nn.Module):
         """Return the version only after securely loading the same snapshot."""
         try:
-            payload = self.conn.get(self._key('train_snapshot'))
+            payload = cast(Any, self.conn.get(self._key('train_snapshot')))
             if payload is None:
                 return None
             raw = payload.encode() if isinstance(payload, str) else payload
@@ -522,7 +522,8 @@ class RedisCache:
         processing_key = key + ':processing'
         claim_key = key + ':inflight'
         try:
-            raw = self.conn.brpoplpush(key, processing_key, timeout=timeout)
+            raw = cast(bytes | str | None,
+                       self.conn.brpoplpush(key, processing_key, timeout=timeout))
         except redis.ConnectionError:
             raise
         except Exception as exc:
@@ -537,15 +538,15 @@ class RedisCache:
         except Exception:
             # Quarantine corrupt/unsafe payloads instead of repeatedly retrying.
             try:
-                self.conn.lrem(processing_key, 1, raw)
-                self.conn.lpush(key + ':deadletter', raw)
+                self.conn.execute_command("LREM", processing_key, 1, raw)
+                self.conn.execute_command("LPUSH", key + ':deadletter', raw)
             except Exception:
                 self.log.exception(f"deadletter {queue_name} failed")
             self.log.exception(f"invalid {queue_name} payload quarantined")
             raise
         message_id = envelope['message_id']
         try:
-            self.conn.hset(claim_key, message_id, _time.time())
+            self.conn.hset(claim_key, message_id, str(_time.time()))
         except Exception:
             self.log.exception(f"record inflight claim failed queue={queue_name}")
         return {
@@ -611,7 +612,7 @@ class RedisCache:
         processing_key = key + ':processing'
         claim_key = key + ':inflight'
         try:
-            items = self.conn.lrange(processing_key, 0, -1)
+            items = cast(list, self.conn.lrange(processing_key, 0, -1))
         except Exception as exc:
             self.log.exception(f"recover_stale read failed queue={queue_name}")
             raise RedisTransportError(str(exc)) from exc
@@ -626,15 +627,17 @@ class RedisCache:
             except Exception:
                 continue
             try:
-                claimed = self.conn.hget(claim_key, message_id) if message_id else None
+                claimed = (cast(bytes | str | None,
+                                self.conn.hget(claim_key, message_id))
+                           if message_id else None)
             except Exception:
                 self.log.exception(f"recover_stale claim read failed queue={queue_name}")
                 continue
             claimed_at = float(claimed) if claimed is not None else 0.0
             if now - claimed_at >= timeout:
                 try:
-                    self.conn.lrem(processing_key, 0, raw)
-                    self.conn.lpush(key, raw)
+                    self.conn.execute_command("LREM", processing_key, 0, raw)
+                    self.conn.execute_command("LPUSH", key, raw)
                     if message_id:
                         self.conn.hdel(claim_key, message_id)
                     recovered += 1

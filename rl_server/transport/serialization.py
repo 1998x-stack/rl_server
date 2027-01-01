@@ -154,7 +154,7 @@ def safe_dumps(obj: Any) -> bytes:
     return zlib.compress(frame)
 
 
-def safe_loads(payload: bytes) -> Any:
+def safe_loads(payload: bytes | bytearray | str) -> Any:
     """Decode ``safe_dumps`` output; reject pickle/unknown payloads."""
     if isinstance(payload, str):
         payload = payload.encode()

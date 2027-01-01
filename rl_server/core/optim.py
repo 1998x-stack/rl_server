@@ -180,7 +180,7 @@ def apply_update_atomic(model: torch.nn.Module, version: int, grads_buffer) -> N
     """Apply an optimizer update or roll back on exception/non-finite result."""
     snapshot = snapshot_training_state(model)
     try:
-        model.update_state(version, grads_buffer)
+        getattr(model, "update_state")(version, grads_buffer)
         if not parameters_are_finite(model):
             raise FloatingPointError("optimizer update produced non-finite parameters")
     except Exception:
