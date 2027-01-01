@@ -223,6 +223,28 @@ class RedisCache:
                          queue_key + ':deadletter'])
         return self.conn.delete(*keys)
 
+    def set_heartbeat(self, payload: Dict, ttl_seconds: int = 60, owner: str = None) -> bool:
+        """Publish an expiring structured heartbeat (safe payload)."""
+        key = self._key(f"aggregator_heartbeat:{owner}" if owner else "aggregator_heartbeat")
+        try:
+            self.conn.set(key, safe_dumps(dict(payload)), ex=max(1, int(ttl_seconds)))
+            return True
+        except Exception:
+            self.log.exception("set_heartbeat failed")
+            return False
+
+    def get_heartbeat(self, owner: str = None):
+        """Read heartbeat payload, or None if missing/expired/corrupt."""
+        key = self._key(f"aggregator_heartbeat:{owner}" if owner else "aggregator_heartbeat")
+        try:
+            raw = self.conn.get(key)
+            if raw is None:
+                return None
+            return safe_loads(raw)
+        except Exception:
+            self.log.exception("get_heartbeat failed")
+            return None
+
     def set_exit_flag(self, exit_flag: bool):
         """写入全局退出标志，供远程 worker 轮询。"""
         try:

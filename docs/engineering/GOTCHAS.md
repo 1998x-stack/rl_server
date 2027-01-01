@@ -243,3 +243,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_worker_seeds.py`, `test_utils.py`, existing entrypoint/train atomicity tests.
 - Applicability: every spawned worker and seeded entrypoint.
 - Reusable principle: seed is a function of stable coordinates (run, component, identity), not process-local mutable state.
+
+### GOTCHA-021 — Liveness needs committed-progress evidence, not just a running loop
+- ID / SHA / Issues: GOTCHA-021 / baseline `e1537d3` / R2-049
+- Invariant: aggregator publishes an expiring structured heartbeat (`committed_version`, `updates`, `accepted`, `rejected`, `failed_updates`, `last_commit_time`, `timestamp`, owner id) whose TTL exceeds the heartbeat interval; if no successful model publish occurs within `stall_timeout`, it logs, shuts down (checkpointing only the committed version) and raises `RuntimeError`; uncommitted pending versions never advance committed version.
+- Reproduction: `tests/unit/test_golden_aggregator_watchdog.py` failed baseline: `RedisCache.set_heartbeat/get_heartbeat` absent; stalled loop spun until 30s pytest timeout instead of failing closed.
+- Root cause: loop only logged throttled progress locally; no machine-readable heartbeat, and no timeout on absence of publish success.
+- Rejected hypotheses: local logs suffice (external monitors/other processes cannot query them); treating accepted gradient batches as progress (only committed published versions count—failed update/publish retries must not reset stall clock).
+- Fix: `RedisCache.set_heartbeat/get_heartbeat` with safe payload and expiry; aggregator writes initial and periodic heartbeat; updates `last_commit_time` only on successful publication; stall watchdog fails closed via `_shutdown(current_train_version)` and raises.
+- Regression test: `tests/unit/test_golden_aggregator_watchdog.py`, existing aggregator/fencing/redis reliability tests.
+- Applicability: aggregator loop and any external orchestrator watching training liveness.
+- Reusable principle: heartbeat must carry the monotonic committed state and expire; watchdog resets only on real commit, never on activity.

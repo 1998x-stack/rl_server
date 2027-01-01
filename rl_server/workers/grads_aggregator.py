@@ -97,6 +97,12 @@ class GradsAggregator:
             raise RuntimeError("Unable to acquire publisher lease")
         self.last_lease_renew = time.time()
         self.last_publish_error = None
+        self.heartbeat_interval = max(0.0, float(model_redis_config.get('heartbeat_interval', 30.0)))
+        self.stall_timeout = max(0.0, float(model_redis_config.get('stall_timeout', 300.0)))
+        self.heartbeat_ttl_seconds = max(1, int(model_redis_config.get(
+            'heartbeat_ttl_seconds', max(30, int(self.heartbeat_interval * 3) + 5))))
+        self.last_commit_time = time.time()
+        self.last_heartbeat_time = 0.0
 
         self.model_redis.set_exit_flag(False)
         if not self.model_redis.set_train_version_model(
@@ -104,6 +110,33 @@ class GradsAggregator:
                 lease_owner=self.publisher_owner, fencing_token=self.fencing_token,
                 lease_ttl_ms=self.lease_ttl_ms):
             raise RuntimeError("Unable to publish initial model snapshot")
+        self._publish_heartbeat({'updates': 0, 'accepted': 0, 'rejected': 0, 'failed_updates': 0})
+
+    def _heartbeat_payload(self, stats=None):
+        stats = stats or {}
+        return {
+            'owner': getattr(self, 'publisher_owner', None),
+            'committed_version': int(getattr(self, 'current_train_version', 0)),
+            'updates': int(stats.get('updates', 0)),
+            'accepted': int(stats.get('accepted', 0)),
+            'rejected': int(stats.get('rejected', 0)),
+            'failed_updates': int(stats.get('failed_updates', 0)),
+            'last_commit_time': getattr(self, 'last_commit_time', None),
+            'timestamp': time.time(),
+        }
+
+    def _publish_heartbeat(self, stats=None):
+        """Best-effort expiring heartbeat for external liveness/progress monitors."""
+        if not hasattr(self.model_redis, 'set_heartbeat'):
+            return
+        try:
+            self.model_redis.set_heartbeat(
+                self._heartbeat_payload(stats),
+                ttl_seconds=int(getattr(self, 'heartbeat_ttl_seconds', 60)),
+                owner=getattr(self, 'publisher_owner', None),
+            )
+        except Exception:
+            self.log.exception("aggregator heartbeat publish failed")
 
     def _accept_gradients(self, grads, grads_version) -> bool:
         """Reject stale, malformed and non-finite gradients before applying."""
@@ -288,6 +321,10 @@ class GradsAggregator:
         max_failures = max(1, int(getattr(self, 'max_consecutive_failures', 3)))
         pending_receipts = []
         fatal_error = None
+        last_commit_time = float(getattr(self, 'last_commit_time', started))
+        last_heartbeat_time = float(getattr(self, 'last_heartbeat_time', 0.0))
+        heartbeat_interval = float(getattr(self, 'heartbeat_interval', 30.0))
+        stall_timeout = float(getattr(self, 'stall_timeout', 300.0))
         last_lease_renew = float(getattr(self, 'last_lease_renew', time.time()))
         lease_renew_interval = float(getattr(
             self, 'lease_renew_interval',
@@ -313,6 +350,23 @@ class GradsAggregator:
                         fatal_error = RuntimeError("publisher lease lost")
                         break
                     last_lease_renew = time.time()
+
+                now = time.time()
+                if heartbeat_interval <= 0.0 or now - last_heartbeat_time >= heartbeat_interval:
+                    self._publish_heartbeat(stats)
+                    last_heartbeat_time = now
+                if stall_timeout > 0.0 and now - last_commit_time >= stall_timeout:
+                    self.log.error(
+                        f"aggregator stalled without committed progress "
+                        f"version={self.current_train_version} "
+                        f"stall_secs={now - last_commit_time:.3f} "
+                        f"timeout={stall_timeout}"
+                    )
+                    self._shutdown(self.current_train_version, stats)
+                    fatal_error = RuntimeError(
+                        f"gradient aggregation stalled without committed progress "
+                        f"for {now - last_commit_time:.3f}s")
+                    break
 
                 if should_exit() and not shutdown_started:
                     shutdown_started = True
@@ -356,6 +410,8 @@ class GradsAggregator:
                         grads_buffer = None
                         grads_count = 0
                         stats['updates'] += 1
+                        self.last_commit_time = time.time()
+                        last_commit_time = self.last_commit_time
                         consecutive_failures = 0
                         self._ack_receipts(pending_receipts, mark_processed=True)
                         pending_receipts = []
