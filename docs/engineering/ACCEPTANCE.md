@@ -9,7 +9,7 @@ is updated as evidence lands; the authoritative gate table lives in
 | Gate | Current | Evidence | Requirement |
 | --- | --- | --- | --- |
 | A0 Provenance | PASS | `.state/evidence/baseline/environment.json`, `.state/evidence/r2_archive/README.txt`, `.state/evidence/gpu/nvidia_smi_20270101.txt` | archive blob SHA `9121a070...` verified; HEAD/branch/worktree and fresh host baseline recorded; GPU occupancy snapshot captured |
-| A1 Mathematics | PASS | `.state/evidence/a1_math_golden.log` (139 passed), `.state/evidence/pytest_final.log` (366 passed) | independent Golden Tests for DQN/SAC/PPO/MicroRTS/TD3, trajectories, numerics; all R2 mathematics P0/P1 closed |
+| A1 Mathematics | PASS | `.state/evidence/a1_math_golden.log` (139 passed), `.state/evidence/pytest_final.log` (369 passed) | independent Golden Tests for DQN/SAC/PPO/MicroRTS/TD3, trajectories, numerics; all R2 mathematics P0/P1 closed |
 | A2 Reliability | PASS | `.state/evidence/a2_reliability.log` (70 passed), `.state/evidence/pytest_final.log` | atomic updates, Redis envelopes/ack/recovery, fencing, checkpoints/resume, watchdog, lifecycle tests executed on CPU/fakeredis |
 | A3 E2E | PASS | `.state/evidence/a3_e2e/manifest.json`, `train.out`, `check.out`, `checksums.txt` | local CPU DQNGymClassic: 259 committed updates, checkpoint save, SIGTERM clean shutdown (`graceful=True`, exit 0, `Exit OK`), independent `check.py` loaded version 259 and evaluated 2 episodes, rc 0 |
 | A4 Science | PASS | `.state/evidence/mujoco/summary.json`, `.state/evidence/mujoco/mujoco_E0_*`..`mujoco_E4_*` | preregistered CPU MuJoCo E0 (5 envs), E1 (5 envs), E2, E3b (3 dev seeds learning signal), E4 (5 frozen final seeds, promotion criterion PASS with CI caveat); Swimmer E3 negative reported honestly; historical comparison NOT_RUN/INCONCLUSIVE (no matched historical data) |
@@ -40,7 +40,7 @@ is updated as evidence lands; the authoritative gate table lives in
 ## Final verification (2027-01-01, HEAD after R2 fixes + validation)
 
 - `python3 -m compileall -q rl_server tests scripts` -> rc 0.
-- `CUDA_VISIBLE_DEVICES="" python3 -m pytest tests -q` -> **366 passed in 37.59s** (`.state/evidence/pytest_final.log`).
+- `CUDA_VISIBLE_DEVICES="" python3 -m pytest tests -q` -> **369 passed in 38.41s** (`.state/evidence/pytest_final.log`).
 - Math/golden subset -> 139 passed (`.state/evidence/a1_math_golden.log`).
 - Reliability/fault subset -> 70 passed (`.state/evidence/a2_reliability.log`).
 - E2E local CPU training -> 259 versions accepted/rejected=259/0, clean SIGTERM shutdown
