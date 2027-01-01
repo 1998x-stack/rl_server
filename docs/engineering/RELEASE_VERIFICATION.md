@@ -135,3 +135,65 @@ A0–A4. The only documentation discrepancy is the commit count (36 including th
 V3 prompt commit) and the intentional `R2-006` TERMINAL no-SHA exception, both
 recorded above. V2.1 evidence is independently reproducible from the worktree
 and `.state/evidence/`.
+
+## Phase B–D executed evidence (branch `recovery/r2-v2.1`)
+
+### Toolchain (V1–V2)
+
+- `.venv-tools` created with Python 3.10.12; pinned `ruff==0.17.3`,
+  `mypy==2.4.1`. Evidence: `.state/evidence/v3/toolchain_versions.txt`.
+- Ruff: fixed 2 pre-existing F841 findings (`run_ppo_swimmer.py` unused `e`,
+  `scripts/mujoco_validation.py` unused `started`); `ruff check .` ->
+  `All checks passed!` (0 findings, no `# noqa`). Evidence:
+  `.state/evidence/v3/ruff_after_fix.log`.
+- Mypy baseline: unchanged `mypy.ini` failed with 1 duplicate-module error
+  (`recovery_state` vs `scripts.recovery_state`); with
+  `explicit_package_bases = True` the real baseline was **15 errors in 6
+  files**. All 15 were fixed with real annotations/type corrections (no
+  `# type: ignore`); final `mypy` -> `Success: no issues found in 31 source
+  files`. Evidence: `.state/evidence/v3/mypy_baseline_raw.log`,
+  `mypy_baseline_full.log`, `mypy_after_fix.log`, `mypy_after_mypy.log`.
+
+### Optimization (V3)
+
+- Harness: `scripts/bench_core.py` (9 CPU-only hot paths, `torch.set_num_threads(1)`,
+  5 repeats); baseline vs final in `docs/engineering/OPTIMIZATION_LOG.md`.
+- Kept measured wins: `trajectory_v3_gae` 1.9089 -> 0.6197 ms (3.08x),
+  `ppo_gae_tensors` 5.8617 -> 2.2016 ms (2.66x),
+  `replay_sample_transitions` 0.6381 -> 0.2977 ms (2.14x),
+  `optimizer_atomic_update` 1.2760 -> 0.7037 ms (1.81x).
+- Same-host e2e DQNGymClassic baseline 54 versions / 5.78 ver/s -> after
+  optimizations 64 versions / 6.75 ver/s (+16.8%), reject_pct 0.0, 0 errors.
+- No change to default hyperparameters or public config keys; no baseline
+  update was needed (`evaluate.py` passed against existing
+  `eval/baseline.json`, 29/29 checks, 0 warn).
+
+### Branch full regression (V4)
+
+Executed at HEAD `619a9910ef99a99c17852a71e6d60c09d0357208` (code+docs before
+this verification addendum):
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `CUDA_VISIBLE_DEVICES="" python3 -m pytest tests -q` | 0 | **382 passed in 36.29s** (0 failed, 0 skipped) |
+| `python3 -m compileall -q rl_server tests scripts` | 0 | no output |
+| `.venv-tools/bin/ruff check . --output-format=concise` | 0 | All checks passed |
+| `.venv-tools/bin/mypy` | 0 | Success: no issues found in 31 source files |
+| `CUDA_VISIBLE_DEVICES="" python3 scripts/run_checks.py unit lint typecheck e2e --envs DQNGymClassic --seconds 10 --run-dir .checks/v3_branch_run1` | 0 | all 4 suites passed; unit 382 passed; lint 0; typecheck 0; e2e 67 versions, 7.09 ver/s, exit 0 |
+| `CUDA_VISIBLE_DEVICES="" python3 scripts/evaluate.py --run-dir .checks/v3_branch_run1 --judge off` | 0 | overall **pass**, 29/29 checks passed, 0 warn |
+
+Evidence logs: `.state/evidence/v3/branch_run1/` (`pytest.log`,
+`compileall.log`, `ruff.log`, `mypy.log`, `run_checks.log`, `evaluate.log`,
+`rc.txt`).
+
+## Gate table (executed status)
+
+| Gate | Status | Evidence |
+| --- | --- | --- |
+| V0 Verification | PASS | `docs/engineering/RELEASE_VERIFICATION.md`, `.state/evidence/v3/pytest_phaseA.log` |
+| V1 Toolchain | PASS | `.state/evidence/v3/toolchain_versions.txt`, `ruff_after_fix.log` |
+| V2 Types | PASS | `.state/evidence/v3/mypy_baseline_full.log`, `mypy_after_fix.log` |
+| V3 Optimization | PASS | `docs/engineering/OPTIMIZATION_LOG.md`, `.state/evidence/v3/bench_baseline.json`, `bench_final.json`, `e2e_after4/` |
+| V4 Branch regression | PASS | `.state/evidence/v3/branch_run1/` |
+| V5 Merge to main | NOT_RUN | pending merge + post-merge regression |
+| V6 Push + CI | NOT_RUN | pending push + GitHub Actions watch |

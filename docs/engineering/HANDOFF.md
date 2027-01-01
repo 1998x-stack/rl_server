@@ -1,5 +1,34 @@
 # Recovery Handoff
 
+## V3.0 release phase state (latest)
+
+- Worktree: `/workspace/data/xieming/codes/rl_server-recovery`
+- Branch: `recovery/r2-v2.1` (V2.1 commits + V3.0 verification, toolchain, optimization, release docs)
+- V3.0 contract: `docs/engineering/PROMPT_V3.0.md`
+- Verification: `docs/engineering/RELEASE_VERIFICATION.md` (V0 PASS)
+- Toolchain: `.venv-tools` pinned `ruff==0.17.3`, `mypy==2.4.1`; `ruff check .` 0 findings;
+  `mypy` baseline 15 real errors (after `explicit_package_bases`) reduced to 0 with real annotations
+  (no `type: ignore`) — V1/V2 PASS
+- Optimization: `docs/engineering/OPTIMIZATION_LOG.md`; `scripts/bench_core.py` (9 CPU hot paths,
+  5 repeats); 4 kept measured wins: trajectory_v3 GAE 3.08x, PPO GAE 2.66x, replay sampling 2.14x,
+  atomic update 1.81x; same-host e2e DQNGymClassic 54->64 versions / 5.78->6.75 ver/s (+16.8%),
+  no quality regression vs `eval/baseline.json` — V3 PASS
+- Branch regression: pytest **382 passed**, compileall rc0, ruff 0, mypy 0,
+  `run_checks.py unit lint typecheck e2e --envs DQNGymClassic --seconds 10` all pass,
+  `evaluate.py` overall pass 29/29 checks 0 warn — V4 PASS
+  (evidence `.state/evidence/v3/branch_run1/`)
+- Ledger: `.state/recovery.sqlite3` includes 12 V3-* issues and gates V0–V6
+- V5 merge to `main` and V6 push/CI: pending at this branch checkpoint (explicitly authorized
+  for `main` on origin only; never force-push, never rewrite history; no tags/branch deletion)
+
+### Next actions (V3.0)
+
+1. Run final full regression on the committed branch tip.
+2. Merge `recovery/r2-v2.1` into `main` with `--no-ff`.
+3. Re-run full suite on `main`, push `main`, watch GitHub Actions `python-regression` to completion.
+
+## V2.1 historical handoff
+
 ## Current state (2027-01-01T17:00Z)
 
 - Worktree: `/workspace/data/xieming/codes/rl_server-recovery`

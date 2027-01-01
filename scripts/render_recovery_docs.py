@@ -22,7 +22,7 @@ def main() -> int:
     gates = [dict(r) for r in conn.execute("SELECT * FROM gates ORDER BY name")]
     conn.close()
     lines = [
-        "# R2 Recovery Matrix",
+        "# Recovery Matrix (R2 + V3.0 Release)",
         "",
         f"Derived from authoritative ledger `.state/recovery.sqlite3` at {utc_now()}.",
         "",
@@ -32,14 +32,15 @@ def main() -> int:
         "`9121a070f74d1d1d92860d091a06d5c0c9fd420d`) contains 19 confirmed probe findings but",
         "no enumerated R2-001..R2-049 issue file. The matrix below reconciles all 19",
         "archive findings against current code and adds 30 independently discovered source-audit",
-        "defects plus 1 validation-discovered defect (R2-050). Every row carries provenance",
-        "in `description`; archive-derived IDs are not silently mixed with new findings.",
+        "defects plus 1 validation-discovered defect (R2-050). V3-* rows are the V3.0 release",
+        "verification/toolchain/performance/release phase entries; every row carries provenance",
+        "in `description` or `evidence`; archive-derived IDs are not silently mixed with new findings.",
         "",
         f"Current status counts: `{status['issue_counts']}`",
         "",
         f"Open P0: `{status['open_priority0']}`",
         "",
-        "## Issues (R2-001 .. R2-050)",
+        "## Issues (all ledger rows, R2 + V3)",
         "",
         "| ID | Sev | Pri | Area | Status | Title | Files | Commit | Provenance |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",

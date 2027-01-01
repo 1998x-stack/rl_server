@@ -276,3 +276,25 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_review_fixes.py` plus `test_redis_trainer.py`, golden SAC/TD3/PPO/checkpoint suites; full pytest 377 passed.
 - Applicability: distributed trainer/aggregator failure paths, SAC/TD3 calculator exceptions, checkpoint compatibility, entrypoint config parsing.
 - Reusable principle: every state transition needs a failure-path inverse; exception handlers must restore invariant flags; config plumbing and compatibility identifiers must be explicit and tested, not assumed.
+
+### GOTCHA-024 — Type-checking `scripts/` needs explicit package bases, not a duplicated module
+- ID / SHA / Issues: GOTCHA-024 / V3.0 base `619a991` / V3-003
+- Invariant: `mypy` with `mypy.ini` must check all configured files and report real type errors; duplicate-module configuration errors must be fixed in config rather than hidden.
+- Reproduction: `.venv-tools/bin/mypy` with original `mypy.ini` exited 2 with `Source file found twice under different module names: "recovery_state" and "scripts.recovery_state"` and never checked the remaining files.
+- Root cause: `scripts/` has no `__init__.py` and several scripts insert repo root into `sys.path` then import `scripts.*`; mypy resolved the same file under both top-level and package names.
+- Rejected hypotheses: adding `# type: ignore` to the error (invalid: configuration error, not a line type error); dropping `scripts` from `files` (would hide the toolchain gate).
+- Fix: set `explicit_package_bases = True` in `mypy.ini`; exposed 15 real errors (3 in `redis_cache.py`, 2 in `process.py`, 7 in `mujoco_validation.py`, 1 each in `resume_state.py`, `recovery_state.py`, `reproduce_r2_findings.py`), all fixed with real annotations/Optional types and safe dtype narrowing; zero `type: ignore` added.
+- Regression test: `scripts/run_checks.py typecheck` (and `.venv-tools/bin/mypy`) -> `Success: no issues found in 31 source files`.
+- Applicability: any repository mixing root-level scripts with a package directory and sys.path bootstraps.
+- Reusable principle: fix type-checker configuration so it can analyze the full configured surface; never shrink the checked file set or suppress errors to make a gate green.
+
+### GOTCHA-025 — Rollback snapshots are dominated by generic deepcopy; measure before optimizing hot paths
+- ID / SHA / Issues: GOTCHA-025 / V3.0 base `619a991` / V3-011
+- Invariant: `snapshot_training_state` must return an isolated copy of model weights and cached optimizer moments so rollback restores exact pre-update state; the snapshot fast path must not alias live optimizer tensors.
+- Reproduction: profiling `apply_update_atomic` showed 1.276 ms/call, of which 0.61 ms was `copy.deepcopy(optimizer.state_dict())`; `optimizer.state_dict()` itself was 0.009 ms and manual tensor/container clone was 0.07 ms.
+- Root cause: Python `copy.deepcopy` recursively dispatches over every dict/list/tensor entry in Adam's state dict; tensors only needed `detach().clone()`.
+- Rejected hypotheses: the optimizer step itself was slow (0.43 ms measured separately); model state clone was dominant (0.05 ms); skipping rollback snapshot was acceptable (violates atomic-update contract).
+- Fix: added `_clone_state_value` (tensor detach+clone, recursive dict/list/tuple, immutable scalar passthrough, generic deepcopy fallback) and used it in `snapshot_training_state`; 1.276 -> 0.707 ms (1.80x).
+- Regression test: `tests/unit/test_golden_checkpoint_optim.py::test_snapshot_training_state_fast_clone_is_isolated_and_restorable` plus existing checkpoint/aggregator/train-atomicity suites.
+- Applicability: any rollback/snapshot helper over optimizer state in the training loop or aggregator.
+- Reusable principle: profile the component before optimizing; replace generic deepcopy of known tensor trees with explicit clones while keeping a fallback for unknown types, and prove isolation with a regression test.

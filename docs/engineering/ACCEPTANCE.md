@@ -50,3 +50,18 @@ is updated as evidence lands; the authoritative gate table lives in
   (`.state/evidence/mujoco/summary.json`).
 - GPU impact: none (CUDA hidden for every recovery run); A5/A6 blocked by shared-host
   GPU occupancy; never killed unrelated processes or reset GPUs.
+
+## V3.0 Release Gates (executed evidence only)
+
+| Gate | Current | Evidence | Requirement |
+| --- | --- | --- | --- |
+| V0 Verification | PASS | `docs/engineering/RELEASE_VERIFICATION.md`, `.state/evidence/v3/pytest_phaseA.log` | independent re-execution: 377 passed, compileall rc0, ledger reconciliation, A3 re-derivation, five spot-checks |
+| V1 Toolchain | PASS | `.state/evidence/v3/toolchain_versions.txt`, `ruff_after_fix.log` | pinned `.venv-tools` ruff==0.17.3/mypy==2.4.1, `ruff check .` 0 findings without noqa |
+| V2 Types | PASS | `.state/evidence/v3/mypy_baseline_full.log`, `mypy_after_fix.log` | mypy baseline recorded (15 real errors after package-bases fix), reduced to 0 with real annotations, no type: ignore |
+| V3 Optimization | PASS | `docs/engineering/OPTIMIZATION_LOG.md`, `.state/evidence/v3/bench_final.json`, `e2e_after4/summary.json` | 9-path CPU benchmark >=5 repeats, 4 measured wins kept (1.8-3.1x), e2e +16.8%, no quality regression |
+| V4 Branch regression | PASS | `.state/evidence/v3/branch_run1/` | pytest 382 passed, compileall, ruff 0, mypy 0, run_checks unit/lint/typecheck/e2e pass, evaluate.py pass 29/29 |
+| V5 Merge main | NOT_RUN | pending | merge `recovery/r2-v2.1` into `main` with `--no-ff`, re-run full suite on main |
+| V6 Push + CI | NOT_RUN | pending | push main to origin, watch python-regression run to completion |
+
+V2.1 gates A0–A4 remain PASS and A5/A6 remain BLOCKED as recorded above; no
+V2.1 evidence was downgraded by V3.0.
