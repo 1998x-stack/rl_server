@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.multiprocessing as mp
 
 from rl_server.utils.logging import Log
-from rl_server.utils.process import setup_seed
+from rl_server.utils.process import setup_seed, derive_worker_seed
 from rl_server.algorithms import create_calculate
 
 
@@ -111,7 +111,7 @@ class TrainerWorker:
 
     def process_function(self):
         """子进程入口：循环直到 ``model_dict['is_exit']``，拉取样本并推送梯度。"""
-        setup_seed()
+        setup_seed(derive_worker_seed('trainer', getattr(self, 'trainer_id', 0)))
         self._queue_full_waits = 0
         heartbeat_key = f'trainer_heartbeat_{self.trainer_id}'
         self.model_dict[heartbeat_key] = time.time()

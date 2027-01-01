@@ -8,7 +8,7 @@ import torch.multiprocessing as mp
 from tensorboardX import SummaryWriter
 
 from rl_server.utils.logging import Log
-from rl_server.utils.process import setup_seed
+from rl_server.utils.process import setup_seed, derive_worker_seed
 from rl_server.algorithms import create_net, create_agent
 
 
@@ -48,7 +48,7 @@ class CheckerWorker:
 
     def process_function(self):
         """子进程：复制权重、评估、写 TB，直到退出。"""
-        setup_seed()
+        setup_seed(derive_worker_seed('checker', getattr(self, 'checker_id', 0)))
         check_net = create_net(self.env_name)
         check_agent = create_agent(self.env_name, check_net, is_checker=True)
         # 让长评估在收到退出请求时提前返回 None，而不是被 SIGTERM 强杀。

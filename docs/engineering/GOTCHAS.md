@@ -232,3 +232,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_device_propagation.py`, `test_recovery_device.py`, DQN/trajectory goldens.
 - Applicability: all algorithms, entrypoints and spawned worker processes.
 - Reusable principle: a configuration knob that is never applied at the construction boundary is theater; device is part of the data contract between model, inputs and optimizer state.
+
+### GOTCHA-020 — Derive worker seeds from (run_seed, role, worker_id), never default-seed every process
+- ID / SHA / Issues: GOTCHA-020 / baseline `28a7707` / R2-047
+- Invariant: `setup_seed(role,worker_id)` derives a deterministic independent seed from `RL_SERVER_SEED` (default `1970010101`) via SHA-256 of `run:role:id`; sampler id, trainer id and checker get distinct seeds; main entrypoints honor the same run seed.
+- Reproduction: `tests/unit/test_golden_worker_seeds.py` failed baseline: `derive_worker_seed` absent; all worker `process_function` called `setup_seed()` with identical default seed.
+- Root cause: per-process seed reset ignored worker identity, so parallel samplers/trainers produced correlated streams and different worker counts changed exploration.
+- Rejected hypotheses: global seed was fine for reproducibility (reproducibility requires deterministic per-identity derivation, otherwise adding a worker changes all streams); using PID as seed (non-reproducible).
+- Fix: `process.py` adds `DEFAULT_SEED`, `get_run_seed`, `derive_worker_seed`, and `setup_seed(None)` resolves env run seed; sampler/trainer/checker pass `derive_worker_seed(role, id)`.
+- Regression test: `tests/unit/test_golden_worker_seeds.py`, `test_utils.py`, existing entrypoint/train atomicity tests.
+- Applicability: every spawned worker and seeded entrypoint.
+- Reusable principle: seed is a function of stable coordinates (run, component, identity), not process-local mutable state.

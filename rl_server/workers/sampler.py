@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.multiprocessing as mp
 
 from rl_server.utils.logging import Log
-from rl_server.utils.process import setup_seed
+from rl_server.utils.process import setup_seed, derive_worker_seed
 from rl_server.algorithms import create_agent
 
 
@@ -92,7 +92,7 @@ class SamplerWorker:
 
     def process_function(self):
         """子进程主循环：采样直至收到退出标志。"""
-        setup_seed()
+        setup_seed(derive_worker_seed('sampler', getattr(self, 'sampler_id', 0)))
         self._last_sync_version = -1
         self._queue_full_waits = 0
         sample_agent = create_agent(self.env_name, self.share_model)
