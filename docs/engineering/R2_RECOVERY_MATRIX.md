@@ -1,6 +1,6 @@
 # Recovery Matrix (R2 + V3.0 Release)
 
-Derived from authoritative ledger `.state/recovery.sqlite3` at 2027-01-01T18:54:21Z.
+Derived from authoritative ledger `.state/recovery.sqlite3` at 2027-01-01T19:10:19Z.
 
 ## Provenance note
 
@@ -12,7 +12,7 @@ defects plus 1 validation-discovered defect (R2-050). V3-* rows are the V3.0 rel
 verification/toolchain/performance/release phase entries; every row carries provenance
 in `description` or `evidence`; archive-derived IDs are not silently mixed with new findings.
 
-Current status counts: `{'CLOSED': 63, 'TERMINAL': 1, 'DISCOVERED': 1}`
+Current status counts: `{'CLOSED': 66, 'TERMINAL': 1, 'DISCOVERED': 1}`
 
 Open P0: `['V3-008']`
 
@@ -85,6 +85,9 @@ Open P0: `['V3-008']`
 | V3-010 | P2 | 2 | performance | CLOSED | Optimize ppo_utils.compute_gae_tensors loop (2.70x) | rl_server/core/ppo_utils.py,tests/unit/test_golden_ppo.py | 8254b8eebf0e2b5c1a8aee215fca4280b81e87bd | .state/evidence/v3/bench_opt2_ppo_gae.json |
 | V3-011 | P2 | 2 | performance | CLOSED | Optimize atomic update optimizer snapshot (1.80x) | rl_server/core/optim.py,tests/unit/test_golden_checkpoint_optim.py | ab35972a9cf0317367b07b1b4d138458e652c986 | .state/evidence/v3/bench_opt3_atomic_update.json |
 | V3-012 | P2 | 2 | performance | CLOSED | Optimize ExperienceBuffer.sample_transitions (2.11x) | rl_server/core/buffers.py,tests/unit/test_exps.py | 985fb5bd950c80a18652cfa9a0f8dd0cfc2ee5bf | .state/evidence/v3/bench_opt4_replay.json |
+| V3-013 | P2 | 2 | release | CLOSED | Sync release docs/matrix with post-merge main evidence | docs/engineering/ACCEPTANCE.md,docs/engineering/HANDOFF.md,docs/engineering/R2_RECOVERY_MATRIX.md,docs/engineering/RELEASE_VERIFICATION.md | 3bbb4d3709fe7d9e7800f41c645c63b8b56c06b6 |  |
+| V3-014 | P1 | 1 | toolchain | CLOSED | Fix CI environment-dependent mypy errors and re-run workflow | rl_server/core/optim.py,rl_server/transport/redis_cache.py,rl_server/transport/serialization.py,rl_server/utils/resume_state.py,scripts/mujoco_validation.py | a1bff0d4e13558a53f437f294d9955614f3b399e |  |
+| V3-015 | P2 | 2 | toolchain | CLOSED | Remove redundant casts flagged by CI mypy | rl_server/transport/redis_cache.py | 54e8a007031394b28c6550fea9134f04ec612b33 |  |
 
 ## Gates
 
@@ -103,4 +106,4 @@ Open P0: `['V3-008']`
 | V3 | PASS | docs/engineering/OPTIMIZATION_LOG.md,.state/evidence/v3/bench_baseline.json,.state/evidence/v3/bench_final.json,.state/evidence/v3/e2e_after4/summary.json | Bench harness scripts/bench_core.py (9 hot paths, CPU/1 thread, 5 repeats): kept 4 measured wins (trajectory GAE 3.08x, PPO GAE 2.66x, replay sampling 2.14x, atomic update 1.81x); e2e DQNGymClassic 54->64 versions, 5.78->6.75 ver/s (+16.8%), no quality regression vs eval/baseline.json; every change logged |
 | V4 | PASS | .state/evidence/v3/branch_run1/pytest.log,.state/evidence/v3/branch_run1/ruff.log,.state/evidence/v3/branch_run1/mypy.log,.state/evidence/v3/branch_run1/rc.txt | Full branch regression: pytest 382 passed/0 failed/0 skipped, compileall rc0, ruff 0 findings, mypy 0 errors, run_checks unit/lint/typecheck/e2e all pass, evaluate.py overall pass 29/29 checks 0 warn (e2e DQNGymClassic 67 versions, 7.09 ver/s) |
 | V5 | PASS | .state/evidence/v3/main_run1/pytest.log,.state/evidence/v3/main_run1/rc.txt,.state/evidence/v3/main_run1/summary.json,.state/evidence/v3/main_run1/report.md | Merged recovery/r2-v2.1 into main with --no-ff (merge commit 47c503dce40792b1a95b6a6dcd160132d4024673, first parent b444a7c); post-merge full regression: pytest 382 passed, compileall rc0, ruff 0, mypy 0, run_checks all pass, evaluate.py 29/29 pass 0 warn |
-| V6 | NOT_RUN | - | V3.0 release gate; not yet executed |
+| V6 | PASS | .state/evidence/v3/gh_run_list3.json,.state/evidence/v3/gh_run_watch3.log,.state/evidence/v3/push_main_run3.log | Pushed main fast-forward to origin (3bbb4d3..a1bff0d..54e8a00, no force); python-regression run 53185299337 on 54e8a00 completed success in 3m20s: https://github.com/1998x-stack/rl_server/actions/runs/53185299337. Prior failures fixed: run 53184003678 typecheck 12 dep-visible errors -> a1bff0d; run 53184853624 2 redundant casts -> 54e8a00. |

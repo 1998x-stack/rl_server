@@ -61,7 +61,7 @@ is updated as evidence lands; the authoritative gate table lives in
 | V3 Optimization | PASS | `docs/engineering/OPTIMIZATION_LOG.md`, `.state/evidence/v3/bench_final.json`, `e2e_after4/summary.json` | 9-path CPU benchmark >=5 repeats, 4 measured wins kept (1.8-3.1x), e2e +16.8%, no quality regression |
 | V4 Branch regression | PASS | `.state/evidence/v3/branch_run1/` | pytest 382 passed, compileall, ruff 0, mypy 0, run_checks unit/lint/typecheck/e2e pass, evaluate.py pass 29/29 |
 | V5 Merge main | PASS | merge commit `47c503d`, `.state/evidence/v3/main_run1/` | `--no-ff` merge verified (first parent `b444a7c`); post-merge main suite: pytest 382 passed, compileall/ruff/mypy 0, run_checks pass, evaluate.py 29/29 pass |
-| V6 Push + CI | NOT_RUN | pending | push main to origin, watch python-regression run to completion |
+| V6 Push + CI | PASS | CI run `53185299337` success (3m20s), `https://github.com/1998x-stack/rl_server/actions/runs/53185299337`, `.state/evidence/v3/gh_run_watch3.log` | main pushed fast-forward (no force); python-regression watched to success; two CI failures fixed on new commits before green |
 
 V2.1 gates A0–A4 remain PASS and A5/A6 remain BLOCKED as recorded above; no
 V2.1 evidence was downgraded by V3.0.

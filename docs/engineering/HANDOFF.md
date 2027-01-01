@@ -21,15 +21,19 @@
 - V5 merge to `main`: PASS — merged `--no-ff` at merge commit `47c503d`
   (first parent `b444a7c`); post-merge full suite on `main` passed
   (pytest 382, compileall/ruff/mypy 0, run_checks pass, evaluate 29/29)
-- V6 push/CI: pending push of `main` to `origin` and watch of GitHub Actions
-  `python-regression` (explicitly authorized for `main` only; never force-push,
-  never rewrite history; no tags/branch deletion)
+- V6 push/CI: PASS — main pushed fast-forward to `origin` (commits
+  `a1bff0d`, `54e8a00`; no force-push); GitHub Actions `python-regression` run
+  `53185299337` completed **success** in 3m20s
+  (https://github.com/1998x-stack/rl_server/actions/runs/53185299337)
+- Release complete: V0–V6 PASS; CI failure/fix trail (run `53184003678` 12
+  dependency-visible mypy errors, run `53184853624` 2 redundant casts) fixed in
+  `a1bff0d` and `54e8a00`; final local regression on main in
+  `.state/evidence/v3/main_fix/` (pytest 382 passed, evaluate 29/29)
 
 ### Next actions (V3.0)
 
-1. Push `main` to `origin` and watch the `python-regression` run to completion.
-2. If CI fails, fix on a new commit, re-run tests, push again, and re-watch.
-3. Record V6 evidence/run URL in ledger and final report.
+1. Release complete; no pending V3.0 actions. V2.1 A5/A6 remain blocked on shared-host GPU ownership/capacity.
+2. If further work resumes, re-read PROMPT_V3.0.md, ledger, and this handoff; keep CI green on main.
 
 ## V2.1 historical handoff
 

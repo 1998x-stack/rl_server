@@ -196,7 +196,7 @@ Evidence logs: `.state/evidence/v3/branch_run1/` (`pytest.log`,
 | V3 Optimization | PASS | `docs/engineering/OPTIMIZATION_LOG.md`, `.state/evidence/v3/bench_baseline.json`, `bench_final.json`, `e2e_after4/` |
 | V4 Branch regression | PASS | `.state/evidence/v3/branch_run1/` |
 | V5 Merge to main | PASS | merge commit `47c503d`, `.state/evidence/v3/main_run1/` |
-| V6 Push + CI | NOT_RUN | pending push + GitHub Actions watch |
+| V6 Push + CI | PASS | CI run `53185299337` (success, 3m20s), `https://github.com/1998x-stack/rl_server/actions/runs/53185299337`, `.state/evidence/v3/gh_run_watch3.log` |
 
 
 ## Phase E — merge to `main` and post-merge verification (V5)
@@ -215,5 +215,33 @@ Evidence logs: `.state/evidence/v3/branch_run1/` (`pytest.log`,
 - Evidence: `.state/evidence/v3/main_run1/` (`pytest.log`, `compileall.log`,
   `ruff.log`, `mypy.log`, `run_checks.log`, `evaluate.log`, `rc.txt`,
   `summary.json`, `report.md`).
-- V6 (push + GitHub Actions watch) is executed next; see final gate report /
-  ledger.
+
+
+
+## Phase E — push and GitHub Actions (V6)
+
+- Pushed `main` to `origin https://github.com/1998x-stack/rl_server` without
+  force: `3bbb4d3..a1bff0d` then `a1bff0d..54e8a00` (fast-forward only).
+- First CI run `53184003678` (`https://github.com/1998x-stack/rl_server/actions/runs/53184003678`)
+  failed in `Independent evaluation` with 12 typecheck errors that were only
+  visible when runtime dependencies were installed (`redis`/`torch`/`gymnasium`/
+  `numpy` stubs; isolated `.venv-tools` had `ignore_missing_imports` hiding
+  them). Added real annotations/casts at boundaries in `a1bff0d`:
+  `safe_loads` accepts `str|bytes|bytearray`, `execute_command` for byte Redis
+  list commands, heartbeat claim stored as string, dynamic `update_state`/
+  `train_optim` access via `getattr`/`setattr`, `Box` action bounds and typed
+  local arrays in `mujoco_validation.py`.
+- Second CI run `53184853624`
+  (`https://github.com/1998x-stack/rl_server/actions/runs/53184853624`) failed
+  with 2 `redundant-cast` errors in `redis_cache.py`; fixed in `54e8a00`
+  (cast `Any` at the sync redis boundary, keeping both isolated and
+  dependency-installed mypy at 0 errors).
+- Third CI run **53185299337** on `54e8a007031394b28c6550fea9134f04ec612b33`
+  completed **success** in 3m20s (`{run_url}`): all steps passed including
+  `pytest tests -q --maxfail=1`, pinned ruff/mypy isolated checks and
+  `evaluate.py`. Evidence: `.state/evidence/v3/gh_run_list3.json`,
+  `.state/evidence/v3/gh_run_watch3.log`, `.state/evidence/v3/push_main_run3.log`.
+- Local post-fix full regression on main (`a1bff0d`): pytest 382 passed in
+  36.47s; compileall/ruff/mypy(deps-aware) rc0; run_checks all pass;
+  evaluate 29/29 pass 0 warn (`.state/evidence/v3/main_fix/`).
+- Gate V6: **PASS**.
