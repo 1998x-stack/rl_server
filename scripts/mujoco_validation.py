@@ -365,7 +365,6 @@ def main(argv=None):
     parser.add_argument("--out-dir", default="runs/mujoco")
     args = parser.parse_args(argv)
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-    started = time.time()
     if args.stage == "E0":
         mod = _load_module(args.algo)
         result = run_e0(_env_id(mod, args.env), args.seed)

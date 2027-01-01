@@ -122,7 +122,7 @@ def main():
                         for j, g in enumerate(grads):
                             if g is not None and total_grads[j] is not None:
                                 total_grads[j] += g
-            except ValueError as e:
+            except ValueError:
                 # "exps is not Enough" - buffer not full yet
                 pass
 
