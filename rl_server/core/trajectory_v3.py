@@ -46,12 +46,16 @@ def compute_gae(rollout: RolloutBatch, gamma: float=.99, lam: float=.95):
     term=np.asarray(rollout.terminated,dtype=bool)
     trunc=np.asarray(rollout.truncated,dtype=bool)
     valid=np.asarray(rollout.valid_mask,dtype=bool)
-    advantages=np.zeros_like(r)
+    not_term=~term
+    deltas=r+gamma*not_term*nxt-v
+    decay=(gamma*lam)*(not_term&(~trunc)&valid)
+    invalid=~valid
+    advantages=np.empty_like(r)
     following=np.zeros(r.shape[1],dtype=np.float64)
-    for t in reversed(range(r.shape[0])):
-        delta=r[t]+gamma*(~term[t])*nxt[t]-v[t]
-        can_continue=(~term[t])&(~trunc[t])&valid[t]
-        following=np.where(valid[t],delta+gamma*lam*can_continue*following,0.)
+    for t in range(r.shape[0]-1,-1,-1):
+        following=deltas[t]+decay[t]*following
+        if invalid[t].any():
+            following[invalid[t]]=0.
         advantages[t]=following
     returns=np.where(valid,advantages+v,0.)
     return advantages.astype(np.float32),returns.astype(np.float32)
