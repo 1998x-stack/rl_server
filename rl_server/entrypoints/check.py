@@ -9,6 +9,7 @@ from rl_server.utils.logging import Log
 from rl_server.utils.process import setup_seed, setup_signal_handlers, should_exit
 from rl_server.utils.checkpoint import load_model
 from rl_server.config.loader import load_config
+from rl_server.config.schema import validate_config
 from rl_server.algorithms import create_net, create_agent
 
 
@@ -45,6 +46,7 @@ def main():
         os.path.abspath(os.path.dirname(__file__)), '..', 'config', 'default.yaml'
     )
     config = load_config(config_path, args.override)
+    validate_config(config)
 
     check_log = Log.from_config(config, "checker")
 

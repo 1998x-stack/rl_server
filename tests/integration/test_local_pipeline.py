@@ -27,9 +27,14 @@ class TestLocalDQNPipeline:
         assert len(exps_list) > 0
         assert len(exps_list[0]) > 0
 
-        # Each sample is [state, action, reward, done, train_version]
+        # Extended sample: [state, action, reward, done, version,
+        #                   terminated, truncated, next_observation, behavior_version]
         first_sample = exps_list[0][0]
-        assert len(first_sample) == 5
+        assert len(first_sample) == 9
+        assert isinstance(first_sample[5], (bool, np.bool_))
+        assert isinstance(first_sample[6], (bool, np.bool_))
+        assert first_sample[7].shape == first_sample[0].shape
+        assert isinstance(first_sample[8], (int, np.integer))
 
         # Create calculate module and fill its experience buffer
         calc = DQNGymClassicCalculate(net)

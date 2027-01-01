@@ -4,11 +4,12 @@
 import os
 import time
 import queue
+import numpy as np
 import torch.nn as nn
 import torch.multiprocessing as mp
 
 from rl_server.utils.logging import Log
-from rl_server.utils.process import setup_seed
+from rl_server.utils.process import setup_seed, derive_worker_seed
 from rl_server.algorithms import create_agent
 
 
@@ -47,7 +48,7 @@ class SamplerWorker:
             ``True`` 表示已入队；``False`` 表示收到退出请求后放弃。
         """
         exps_info = dict()
-        exps_info['sample_version'] = self.model_dict['TRAIN_VERSION']
+        exps_info['sample_version'] = self._embedded_behavior_version(exps)
         exps_info['exps'] = exps
         while True:
             if self.model_dict['is_exit']:
@@ -64,9 +65,34 @@ class SamplerWorker:
                     interval=30,
                 )
 
+    def _embedded_behavior_version(self, exps) -> int:
+        """Read behavior-policy version carried by the collected transitions.
+
+        Never relabel a batch with the current model version: the transitions
+        may have been generated from an older snapshot.
+        """
+        try:
+            row = exps[0]
+            n = len(row)
+            if n >= 10:
+                candidate = row[9]
+            elif n == 9:
+                candidate = row[8]
+            elif n == 6:
+                candidate = row[5]
+            elif n == 5:
+                candidate = row[4]
+            else:
+                candidate = None
+            if isinstance(candidate, (int, np.integer)) and not isinstance(candidate, bool):
+                return int(candidate)
+        except (TypeError, IndexError, KeyError):
+            pass
+        return int(self.model_dict.get('TRAIN_VERSION', 0))
+
     def process_function(self):
         """子进程主循环：采样直至收到退出标志。"""
-        setup_seed()
+        setup_seed(derive_worker_seed('sampler', getattr(self, 'sampler_id', 0)))
         self._last_sync_version = -1
         self._queue_full_waits = 0
         sample_agent = create_agent(self.env_name, self.share_model)

@@ -3,6 +3,8 @@
 """
 import copy
 
+import os
+
 import torch
 import torch.nn as nn
 import gymnasium as gym
@@ -13,9 +15,12 @@ from torch.nn import functional as F
 from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
+from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters, validate_finite_gradients
 from rl_server.core.noisy import NoisyLinear
 from rl_server.core.buffers import Experience, ExperienceBuffer
+from rl_server.core.ppo_utils import parse_sac_transition_samples
+
+ALGORITHM_REVISION = "sac-v2"
 
 TRAIN_ENVS = {
     'Swimmer': SimpleNamespace(**{
@@ -23,6 +28,13 @@ TRAIN_ENVS = {
         'OBS_DIM': 8,
         'ACT_DIM': 2,
         'HIDDEN_DIM': 32,
+        'USE_NOISE': True
+    }),
+    'InvertedPendulum': SimpleNamespace(**{
+        'ENV_NAME': "InvertedPendulum-v4",
+        'OBS_DIM': 4,
+        'ACT_DIM': 1,
+        'HIDDEN_DIM': 64,
         'USE_NOISE': True
     }),
     'HalfCheetah': SimpleNamespace(**{
@@ -104,7 +116,15 @@ TRAIN_ENVS = {
     })
 }
 
-current_env_name = 'Swimmer'
+def _select_env(default: str) -> str:
+    selected = os.environ.get('RL_MUJOCO_ENV', default)
+    if selected not in TRAIN_ENVS:
+        raise ValueError(
+            f"Unknown RL_MUJOCO_ENV={selected!r}; supported={sorted(TRAIN_ENVS)}")
+    return selected
+
+
+current_env_name = _select_env('Swimmer')
 
 # Training parameters
 TRAIN_CONFIG = dict()
@@ -123,9 +143,9 @@ TRAIN_CONFIG['ALPHA_LEARNING_RATE'] = 3e-4
 MODEL_CONFIG = dict()
 MODEL_CONFIG['NUM_ENVS'] = 32
 MODEL_CONFIG['NUM_STEPS'] = 1000
-MODEL_CONFIG['OBS_SPACE'] = (8,)
-MODEL_CONFIG['ACTION_SHAPE'] = Box(-1.0, 1.0, (6,), np.float32)
-MODEL_CONFIG['DEVICE'] = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+MODEL_CONFIG['OBS_SPACE'] = (TRAIN_ENVS[current_env_name].OBS_DIM,)
+MODEL_CONFIG['ACTION_SHAPE'] = Box(-1.0, 1.0, (TRAIN_ENVS[current_env_name].ACT_DIM,), np.float32)
+MODEL_CONFIG['DEVICE'] = torch.device('cpu')
 MODEL_CONFIG['MAX_ACTION'] = 1.0
 
 
@@ -240,9 +260,23 @@ class MujocoNormalQNet(AlgoBaseNet):
         return torch.tanh(mus)
 
     def get_sample_data(self, states):
+        actions, _ = self.get_sample_with_log_prob(states)
+        return actions
+
+    def get_sample_with_log_prob(self, states):
+        """Sample a squashed action and its corrected log-probability.
+
+        Returns ``(action, log_prob)`` where ``action = tanh(u)`` and
+        ``log_prob`` is summed over action dimensions with shape ``[B, 1]``.
+        The tanh Jacobian correction is mandatory for the SAC soft target.
+        """
         dists = self.get_distributions(states)
-        actions = dists.sample()
-        return torch.tanh(actions)
+        raw_actions = dists.rsample()
+        actions = torch.tanh(raw_actions)
+        log_prob = dists.log_prob(raw_actions) - torch.log(
+            1.0 - actions.pow(2) + 1e-6
+        )
+        return actions, log_prob.sum(dim=-1, keepdim=True)
 
     def get_check_data(self, states):
         dists = self.get_distributions(states)
@@ -250,9 +284,15 @@ class MujocoNormalQNet(AlgoBaseNet):
         return torch.tanh(mus), dists.entropy()
 
     def get_calculate_data(self, states, actions):
+        """Return ``(Q1, squashed log_prob, entropy)`` for given squashed actions."""
         values = self.q1_value(torch.cat((states, actions), -1))
         dists = self.get_distributions(states)
-        log_probs = dists.log_prob(actions)
+        # Invert tanh safely for the change-of-variables log-probability.
+        safe_actions = actions.clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+        raw_actions = torch.atanh(safe_actions)
+        log_probs = dists.log_prob(raw_actions) - torch.log(
+            1.0 - safe_actions.pow(2) + 1e-6
+        )
         return values, log_probs, dists.entropy()
 
     def update_state(self, version, grads_buffer):
@@ -330,7 +370,7 @@ class MujocoNormalQAgent(AlgoBaseAgent):
 
     def sample_multi_envs(self, model_dict):
         exps = [[] for _ in range(self.num_envs)]
-
+        version = int(model_dict['TRAIN_VERSION'])
         for _ in range(self.num_steps):
             # 采样中途响应退出请求：否则一次 rollout（MuJoCo 数秒、MicroRTS 更久）
             # 期间 worker 无法退出，只能等满 grace 后被 terminate（env/JVM 清理全丢）。
@@ -338,12 +378,19 @@ class MujocoNormalQAgent(AlgoBaseAgent):
                 return None
             actions = self._get_sample_actions(self.states)
             for i in range(self.num_envs):
-                next_state_n, reward_n, done_n, truncated, _ = self.envs[i].step(actions[i])
-                if done_n:
-                    next_state_n = self.envs[i].reset()[0]
-
-                exps[i].append([self.states[i], actions[i], reward_n, done_n, model_dict['TRAIN_VERSION']])
-                self.states[i] = next_state_n
+                current_obs = self.states[i]
+                next_obs, reward_n, terminated_n, truncated_n, _ = self.envs[i].step(actions[i])
+                final_obs = np.asarray(next_obs).copy()
+                if terminated_n or truncated_n:
+                    reset_obs = self.envs[i].reset()[0]
+                    self.states[i] = np.asarray(reset_obs).copy()
+                else:
+                    self.states[i] = final_obs.copy()
+                exps[i].append([
+                    current_obs, actions[i], reward_n,
+                    bool(terminated_n or truncated_n), 0.0, version,
+                    bool(terminated_n), bool(truncated_n), final_obs, version,
+                ])
 
         return exps
 
@@ -363,7 +410,7 @@ class MujocoNormalQAgent(AlgoBaseAgent):
                 return None
             mu, entropy = self._get_single_action(self.states)
             next_state_n, reward_n, is_done, truncated, _ = self.envs.step(mu)
-            if is_done:
+            if is_done or truncated:
                 next_state_n = self.envs.reset()[0]
             self.states = next_state_n
             rewards.append(reward_n)
@@ -371,7 +418,7 @@ class MujocoNormalQAgent(AlgoBaseAgent):
             entropys.append(entropy)
 
             steps += 1
-            if is_done:
+            if is_done or truncated:
                 break
 
         step_record_dict['sum_rewards'] = np.sum(rewards)
@@ -382,13 +429,15 @@ class MujocoNormalQAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        states_v = torch.Tensor(np.array(states))
+        states_v = torch.as_tensor(np.array(states), dtype=torch.float32,
+                                   device=self._net_device())
         actions = self.sample_net.get_sample_data(states_v)
         return actions.cpu().numpy()
 
     @torch.no_grad()
     def _get_single_action(self, state):
-        state_v = torch.Tensor(np.array(state))
+        state_v = torch.as_tensor(np.array(state), dtype=torch.float32,
+                                  device=self._net_device())
         mu, entropy = self.sample_net.get_check_data(state_v)
         return mu.cpu().numpy(), entropy.cpu().numpy()
 
@@ -421,20 +470,22 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
 
         gamma = self.train_config['GAMMA']
 
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples])
-
-        for state, action, reward, done, next_state in zip(s_states[:-1], s_actions[:-1], s_rewards[:-1], s_dones[:-1], s_states[1:]):
-            exp = Experience(state, action, reward, done, next_state)
+        parsed = parse_sac_transition_samples(samples)
+        for i in range(len(parsed["states"])):
+            if not parsed["has_next"][i]:
+                continue
+            exp = Experience(
+                parsed["states"][i], parsed["actions"][i], parsed["rewards"][i],
+                bool(parsed["done"][i]), parsed["next_states"][i],
+                bool(parsed["terminated"][i]), bool(parsed["truncated"][i]),
+            )
             self.exps_buffer.append(exp)
 
         if len(self.exps_buffer) < self.batch_size:
             raise ValueError("exps is not Enough")
 
-        self.calculate_net.load_state_dict(self.share_model.state_dict())
         self.calculate_net.to(self.device)
+        self.calculate_net.load_state_dict(self.share_model.state_dict())
         train_version = model_dict['TRAIN_VERSION']
 
         self.calculate_net.zero_grad()
@@ -449,28 +500,35 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
         alpha_loss_value = 0.0
 
         for _ in range(REPEAT_TIME):
-            states, actions, rewards, dones, next_states = self.exps_buffer.sample(self.batch_size)
+            (states, actions, rewards, dones, next_states,
+             terminated, truncated) = self.exps_buffer.sample_transitions(self.batch_size)
 
             t_states = torch.Tensor(states).to(self.device)
             t_actions = torch.Tensor(actions).to(self.device)
             t_rewards = torch.Tensor(rewards).to(self.device)
-            t_dones = torch.Tensor(dones).to(self.device)
+            t_terminated = torch.from_numpy(terminated).bool().to(self.device)
             t_next_states = torch.Tensor(next_states).to(self.device)
 
             # ---- critic：软贝尔曼误差（终局转移必须把自举项置零）----
             q1_values, q2_values = self.calculate_net.get_q_values(t_states, t_actions)
 
             with torch.no_grad():
-                next_actions = self.calculate_net.get_sample_data(t_next_states)
+                next_actions, next_log_prob = self.calculate_net.get_sample_with_log_prob(
+                    t_next_states)
                 # 用目标 critic 估值（原实现用在线 critic 自己给自己当 target）。
                 next_q1 = self.calculate_net.target_q1_value(
                     torch.cat((t_next_states, next_actions), -1))
                 next_q2 = self.calculate_net.target_q2_value(
                     torch.cat((t_next_states, next_actions), -1))
                 next_q = torch.min(next_q1, next_q2)
-                target_q = t_rewards.unsqueeze(1) + gamma * (1.0 - t_dones.unsqueeze(1)) * next_q
+                # Soft Bellman target: entropy bonus uses alpha detached.
+                soft_value = next_q - alpha * next_log_prob
+                target_q = (t_rewards.unsqueeze(1)
+                            + gamma * (1.0 - t_terminated.unsqueeze(1).float()) * soft_value)
 
             q_loss = (F.mse_loss(q1_values, target_q) + F.mse_loss(q2_values, target_q)) / REPEAT_TIME
+            if not bool(torch.isfinite(q_loss).all()):
+                raise FloatingPointError("SAC q_loss is non-finite")
             q_loss.backward()
 
             # ---- actor：重参数化策略梯度 ----
@@ -480,23 +538,27 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
                 list(self.calculate_net.q2_value.parameters())
             for param in critic_params:
                 param.requires_grad_(False)
+            try:
+                dists = self.calculate_net.get_distributions(t_states)
+                raw_actions = dists.rsample()
+                pi_actions = torch.tanh(raw_actions)
+                # tanh 压缩后的 log-prob 需要雅可比修正，否则策略梯度有偏。
+                log_prob = dists.log_prob(raw_actions) - torch.log(1.0 - pi_actions.pow(2) + 1e-6)
+                log_prob = log_prob.sum(dim=-1, keepdim=True)
 
-            dists = self.calculate_net.get_distributions(t_states)
-            raw_actions = dists.rsample()
-            pi_actions = torch.tanh(raw_actions)
-            # tanh 压缩后的 log-prob 需要雅可比修正，否则策略梯度有偏。
-            log_prob = dists.log_prob(raw_actions) - torch.log(1.0 - pi_actions.pow(2) + 1e-6)
-            log_prob = log_prob.sum(dim=-1, keepdim=True)
-
-            q1_pi, q2_pi = self.calculate_net.get_q_values(t_states, pi_actions)
-            actor_loss = (alpha * log_prob - torch.min(q1_pi, q2_pi)).mean() / REPEAT_TIME
-            actor_loss.backward()
-
-            for param in critic_params:
-                param.requires_grad_(True)
+                q1_pi, q2_pi = self.calculate_net.get_q_values(t_states, pi_actions)
+                actor_loss = (alpha * log_prob - torch.min(q1_pi, q2_pi)).mean() / REPEAT_TIME
+                if not bool(torch.isfinite(actor_loss).all()):
+                    raise FloatingPointError("SAC actor_loss is non-finite")
+                actor_loss.backward()
+            finally:
+                for param in critic_params:
+                    param.requires_grad_(True)
 
             # ---- 温度：向目标熵 -act_dim 靠近 ----
             alpha_loss = -(self.calculate_net.log_alpha * (log_prob + target_entropy).detach()).mean()
+            if not bool(torch.isfinite(alpha_loss).all()):
+                raise FloatingPointError("SAC alpha_loss is non-finite")
             alpha_loss.backward()
             alpha_loss_value += float(alpha_loss.item())
 
@@ -509,6 +571,7 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
             if param.grad is not None else None
             for param in trainable_parameters(self.calculate_net)
         ]
+        validate_finite_gradients(grads, "sac")
 
         # 指标交给 trainer 收集（随梯度批次传给主进程 → TensorBoard + 进度行）。
         model_dict['trainer_metrics'] = {

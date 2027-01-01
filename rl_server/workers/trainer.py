@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.multiprocessing as mp
 
 from rl_server.utils.logging import Log
-from rl_server.utils.process import setup_seed
+from rl_server.utils.process import setup_seed, derive_worker_seed
 from rl_server.algorithms import create_calculate
 
 
@@ -111,7 +111,7 @@ class TrainerWorker:
 
     def process_function(self):
         """子进程入口：循环直到 ``model_dict['is_exit']``，拉取样本并推送梯度。"""
-        setup_seed()
+        setup_seed(derive_worker_seed('trainer', getattr(self, 'trainer_id', 0)))
         self._queue_full_waits = 0
         heartbeat_key = f'trainer_heartbeat_{self.trainer_id}'
         self.model_dict[heartbeat_key] = time.time()
@@ -163,7 +163,8 @@ class TrainerWorker:
                 # 写清阶段，否则合并后的 traceback 无法判断是取样本还是算梯度出错。
                 self.log.exception(f'trainer loop trainer={self.trainer_id}')
                 continue
-                self.log.log_info(
+
+        self.log.log_info(
             f'trainer exit pid={os.getpid()} trainer={self.trainer_id} batches={batches} '
             f'queue_full_waits={self._queue_full_waits}'
         )

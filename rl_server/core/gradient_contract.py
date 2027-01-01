@@ -87,6 +87,10 @@ def gradient_batch_rejection(
     """
     if type(version) is not int:
         return REASON_VERSION_TYPE
+    if type(current_version) is not int:
+        return REASON_VERSION_TYPE
+    if type(max_lag) is not int or isinstance(max_lag, bool):
+        return REASON_LAG_INVALID
     if max_lag < 0:
         return REASON_LAG_INVALID
     if version > current_version:

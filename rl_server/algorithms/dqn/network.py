@@ -11,6 +11,8 @@ from types import SimpleNamespace
 from rl_server.core.base import AlgoBaseNet, layer_init
 from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
 
+ALGORITHM_REVISION = "dqn-classic-v2"
+
 TRAIN_ENVS = {
     'CartPole': SimpleNamespace(**{
         'ENV_NAME': "CartPole-v1",
@@ -64,7 +66,7 @@ class DQNModelConfig:
 
 # DEVICE is kept as a separate mutable module-level variable (not in frozen dataclass)
 # because set_device() in algorithms/__init__.py modifies it at runtime
-MODEL_CONFIG_DEVICE = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+MODEL_CONFIG_DEVICE = torch.device('cpu')
 MODEL_CONFIG = DQNModelConfig()
 
 MAX_BUFFER_SIZE = 100000
@@ -98,7 +100,7 @@ class DQNGymClassicNet(AlgoBaseNet):
         out = self.network(states)
         advantage = self.advantage(out)
         value = self.value(out)
-        return value + advantage - advantage.mean()
+        return value + advantage - advantage.mean(dim=-1, keepdim=True)
 
     def forward(self, states):
         """贪心动作：返回 Q 最大维度的索引。"""

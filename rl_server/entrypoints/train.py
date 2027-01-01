@@ -2,16 +2,22 @@
 """本地多进程训练入口：Trainer / Sampler / Checker 与主进程梯度聚合。
 """
 import collections
+import hashlib
+import json
 import os
 import argparse
 import time
 import queue
+import subprocess
 import torch.multiprocessing as mp
 import numpy as np
 
 from rl_server.utils.logging import Log
 from rl_server.utils.process import setup_mp, setup_seed, should_exit, setup_signal_handlers
-from rl_server.utils.checkpoint import save_model, load_model
+from rl_server.utils.checkpoint import (
+    save_model, load_model, load_model_with_resume, CheckpointError,
+)
+from rl_server.utils.resume_state import collect_resume_state
 from rl_server.core.gradient_contract import (
     DEFAULT_LAG_CAP,
     REASON_FUTURE,
@@ -21,12 +27,20 @@ from rl_server.core.gradient_contract import (
     resolve_max_gradient_lag,
 )
 from rl_server.config.loader import load_config
-from rl_server.algorithms import create_net, set_device
-from rl_server.core.optim import trainable_parameters
+from rl_server.config.schema import validate_config
+from rl_server.algorithms import create_net, get_algorithm_revision, set_device
+from rl_server.core.optim import apply_update_atomic, trainable_parameters
 from rl_server.workers.sampler import SamplerWorker
 from rl_server.workers.trainer import TrainerWorker
 from rl_server.workers.checker import CheckerWorker
 from tensorboardX import SummaryWriter
+
+
+def _commit_optimizer_update(net, current_version: int, grads_buffer) -> int:
+    """Atomically apply one update; return the new version only on success."""
+    next_version = current_version + 1
+    apply_update_atomic(net, next_version, grads_buffer)
+    return next_version
 
 
 def parse_args():
@@ -46,7 +60,29 @@ def parse_args():
                         help='Model file prefix')
     parser.add_argument('--version', type=str, default=None,
                         help='Model version to load')
+    parser.add_argument('--resume-mode', choices=['warm', 'resume', 'exact'],
+                        default='resume',
+                        help='warm=weights only; resume=weights+state; exact=require resume state')
     return parser.parse_args()
+
+
+def _config_digest(config: dict) -> str:
+    canonical = json.dumps(config, sort_keys=True, default=str, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def _source_sha() -> str:
+    env_sha = os.environ.get('RL_SERVER_CODE_SHA')
+    if env_sha:
+        return env_sha
+    try:
+        return subprocess.check_output(
+            ['git', 'rev-parse', 'HEAD'],
+            cwd=os.path.abspath(os.path.dirname(__file__)),
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return 'unknown'
 
 
 def _stop_workers(workers, log, timeout: float = 15.0):
@@ -100,6 +136,7 @@ def main():
         os.path.abspath(os.path.dirname(__file__)), '..', 'config', 'default.yaml'
     )
     config = load_config(config_path, args.override)
+    validate_config(config)
 
     train_log = Log.from_config(config, "train_main_local")
 
@@ -127,6 +164,7 @@ def main():
     device_str = training_cfg.get('device', 'cpu')
     try:
         set_device(env_name, device_str)
+        os.environ['RL_SERVER_DEVICE'] = str(device_str)
     except Exception:
         train_log.exception(f"algorithm load failed env={env_name} device={device_str}")
         raise SystemExit(2)
@@ -158,7 +196,38 @@ def main():
     else:
         train_log.log_info("GPU mode: skipping share_memory (workers sync via load_state_dict)")
 
-    current_train_version = load_model(train_net, f"{model_prefix}_{env_name}", model_version)
+    checkpoint_metadata = {
+        'algorithm_revision': get_algorithm_revision(env_name),
+        'config_digest': _config_digest(config),
+        'source_sha': _source_sha(),
+    }
+    resumed_state = None
+    resume_error = None
+    if args.resume_mode == 'warm':
+        current_train_version = load_model(
+            train_net, f"{model_prefix}_{env_name}", model_version)
+    else:
+        try:
+            resume_result = load_model_with_resume(
+                train_net, f"{model_prefix}_{env_name}", model_version,
+                expected_revision=checkpoint_metadata['algorithm_revision'],
+                expected_config_digest=checkpoint_metadata['config_digest'],
+                restore_rng=True,
+                strict_exact=(args.resume_mode == 'exact'),
+            )
+        except CheckpointError as exc:
+            resume_error = exc
+            resume_result = None
+        if resume_error is not None:
+            train_log.error(
+                f"resume failed env={env_name} prefix={model_prefix}_{env_name} "
+                f"mode={args.resume_mode} error={resume_error}")
+            raise SystemExit(1)
+        if resume_result is None:
+            current_train_version = None
+        else:
+            current_train_version = resume_result['version']
+            resumed_state = resume_result['resume_state']
     missing_keys = getattr(train_net, '_checkpoint_missing_keys', []) or []
     if missing_keys and hasattr(train_net, 'sync_targets'):
         # 旧检查点不含目标 critic（例如 SAC 结构升级前）：用在线权重重同步后再训练。
@@ -171,7 +240,9 @@ def main():
         current_train_version = 0
     else:
         current_train_version = int(current_train_version)
-        train_log.log_info(f"Resumed from version {current_train_version}")
+        train_log.log_info(
+            f"Resumed from version {current_train_version} mode={args.resume_mode} "
+            f"resume_state={'yes' if resumed_state is not None else 'no'}")
 
     manager = mp.Manager()
     model_dict = manager.dict()
@@ -238,6 +309,11 @@ def main():
     cold_start_rejected = 0  # 启动瞬态：worker 首批梯度必然来自 version=0
     accepted_gradients = 0
     reject_reasons = collections.Counter()
+    if isinstance(resumed_state, dict) and isinstance(resumed_state.get('counters'), dict):
+        counters = resumed_state['counters']
+        accepted_gradients = int(counters.get('accepted', 0))
+        rejected_gradients = int(counters.get('rejected', 0))
+        cold_start_rejected = int(counters.get('cold_start_rejected', 0))
     # 每条梯度"到达时的滞后"（current_version - grads_version）。它直接反映流水线延迟：
     # lag 设得比它小，就等于把正常在途的梯度当垃圾扔掉。
     arrival_lags = collections.deque(maxlen=256)
@@ -245,7 +321,28 @@ def main():
     training_started = time.time()
     last_progress_ts = training_started
     shutdown_started = False
+    failed_update_streak = 0
     latest_metrics = None
+
+    def _save_training_checkpoint(version):
+        resume = collect_resume_state(
+            train_net,
+            counters={
+                'version': int(version),
+                'accepted': accepted_gradients,
+                'rejected': rejected_gradients,
+                'cold_start_rejected': cold_start_rejected,
+            },
+            replay_policy={
+                'max_versions': max_versions,
+                'checkpoint_interval': checkpoint_interval,
+            },
+        )
+        return save_model(
+            train_net, f"{model_prefix}_{env_name}", str(version),
+            max_versions=max_versions, metadata=checkpoint_metadata,
+            resume_state=resume,
+        )
 
     def _shutdown(reason):
         """一次性关闭：写入模型、通知 worker、逐个收工；任何步骤失败都只记录不重试。"""
@@ -254,8 +351,7 @@ def main():
             f"accepted={accepted_gradients} rejected={rejected_gradients}"
         )
         _run_shutdown((
-            ("save_model", lambda: save_model(
-                train_net, f"{model_prefix}_{env_name}", str(current_train_version))),
+            ("save_model", lambda: _save_training_checkpoint(current_train_version)),
             ("signal_workers", lambda: model_dict.__setitem__('is_exit', True)),
             ("stop_samplers", lambda: _stop_workers(samplers, train_log)),
             ("stop_trainers", lambda: _stop_workers(trainers, train_log)),
@@ -288,8 +384,25 @@ def main():
                 break
 
             if grads_count >= num_update_grads:
-                current_train_version += 1
-                train_net.update_state(current_train_version, grads_buffer)
+                try:
+                    next_version = _commit_optimizer_update(
+                        train_net, current_train_version, grads_buffer)
+                except Exception:
+                    train_log.exception(
+                        f"optimizer update failed current_version={current_train_version}")
+                    grads_count = 0
+                    grads_buffer = None
+                    failed_update_streak += 1
+                    if failed_update_streak >= 3:
+                        train_log.error(
+                            f"aborting: repeated optimizer update failures "
+                            f"count={failed_update_streak} version={current_train_version}")
+                        shutdown_started = True
+                        _shutdown("update_failed")
+                        raise SystemExit(1)
+                    continue
+                failed_update_streak = 0
+                current_train_version = next_version
                 model_dict['TRAIN_VERSION'] = current_train_version
 
                 # 指标随梯度批次而来：每个版本都能拿到自己的 loss/norm（原先靠版本对号，只有 1/N 命中）。
@@ -329,8 +442,7 @@ def main():
 
                 if (checkpoint_interval > 0
                         and current_train_version % checkpoint_interval == 0):
-                    saved_path = save_model(train_net, f"{model_prefix}_{env_name}",
-                                            str(current_train_version), max_versions=max_versions)
+                    saved_path = _save_training_checkpoint(current_train_version)
                     if saved_path:
                         train_log.log_info(
                             f"checkpoint saved version={current_train_version} path={saved_path}"
@@ -504,16 +616,6 @@ def _reason_hint(reason: str) -> str:
         'non_float_dtype': 'gradient dtype is not floating point',
         'not_sequence': 'gradient payload is not a list/tuple',
     }.get(reason, 'inspect the producing calculator')
-
-
-def _suggested_lag(grads_per_batch) -> str:
-    """给出能覆盖整批梯度的 ``max_gradient_lag`` 建议值。
-
-    用**观察到的最大批次**而不是均值：均值里混着"还在生产中"的半批，会低估。
-    """
-    if not grads_per_batch:
-        return "?"
-    return str(max(1, max(grads_per_batch.values()) - 1))
 
 
 def _check_backlog(depth, capacity, log, num_trainers: int) -> None:

@@ -8,8 +8,11 @@ import torch.nn.functional as F
 from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
+from rl_server.core.optim import assign_gradients, default_device, get_cached_adam, trainable_parameters, validate_finite_gradients
 from rl_server.core.buffers import Experience, ExperienceBuffer
+from rl_server.core.ppo_utils import parse_dqn_samples
+
+ALGORITHM_REVISION = "dqn-atari-v2"
 
 TRAIN_ENVS = {
     'Pong': SimpleNamespace(**{
@@ -65,7 +68,7 @@ MODEL_CONFIG['NUM_ENVS'] = 4
 MODEL_CONFIG['NUM_STEPS'] = 128
 MODEL_CONFIG['OBS_SPACE'] = (84, 84, 4)
 MODEL_CONFIG['ACTION_SHAPE'] = [TRAIN_ENVS[current_env_name].ACT_DIM]
-MODEL_CONFIG['DEVICE'] = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+MODEL_CONFIG['DEVICE'] = torch.device('cpu')
 
 MAX_BUFFER_SIZE = 500000
 
@@ -147,6 +150,7 @@ class AtariDQNAgent(AlgoBaseAgent):
 
     def sample_multi_envs(self, model_dict):
         exps = [[] for _ in range(self.num_envs)]
+        version = int(model_dict['TRAIN_VERSION'])
         for _ in range(self.num_steps):
             # 采样中途响应退出请求：否则一次 rollout（MuJoCo 数秒、MicroRTS 更久）
             # 期间 worker 无法退出，只能等满 grace 后被 terminate（env/JVM 清理全丢）。
@@ -154,12 +158,20 @@ class AtariDQNAgent(AlgoBaseAgent):
                 return None
             actions = self._get_sample_actions(self.states)
             for i in range(self.num_envs):
-                next_state_n, reward_n, done_n, truncated, _ = self.envs[i].step(actions[i])
-                if done_n or truncated:
-                    next_state_n = self.envs[i].reset()[0]
+                current_obs = self.states[i]
+                next_obs, reward_n, terminated_n, truncated_n, _ = self.envs[i].step(actions[i])
+                final_obs = np.asarray(next_obs).copy()
+                if terminated_n or truncated_n:
+                    reset_obs = self.envs[i].reset()[0]
+                    self.states[i] = np.asarray(reset_obs).copy()
+                else:
+                    self.states[i] = final_obs.copy()
                 reward_n = np.clip(reward_n, -1.0, 1.0)
-                exps[i].append([self.states[i], actions[i], reward_n, done_n or truncated, model_dict['TRAIN_VERSION']])
-                self.states[i] = next_state_n
+                exps[i].append([
+                    current_obs, actions[i], reward_n,
+                    bool(terminated_n or truncated_n), version,
+                    bool(terminated_n), bool(truncated_n), final_obs, version,
+                ])
             self._decay_epsilon()
         return exps
 
@@ -173,25 +185,31 @@ class AtariDQNAgent(AlgoBaseAgent):
                 return None
             action = self._get_single_action(self.states)
             next_state_n, reward_n, is_done, truncated, _ = self.envs.step(action)
-            self.states = next_state_n
             rewards.append(reward_n)
             actions.append(action)
             if is_done or truncated:
+                self.states = self.envs.reset()[0]
                 break
+            self.states = next_state_n
         return {'sum_rewards': np.sum(rewards), 'average_mus': np.mean(actions)}
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        t_states = torch.FloatTensor(np.array(states))
-        if np.random.random() > self.epsilon:
-            actions = self.sample_net(t_states).cpu().numpy()
-        else:
-            actions = np.random.choice(self.act_dim, size=len(states))
+        t_states = torch.as_tensor(np.array(states), dtype=torch.float32,
+                                   device=self._net_device())
+        actions = np.asarray(self.sample_net(t_states).cpu().numpy())
+        if self.epsilon > 0:
+            explore = np.random.random(size=len(states)) < self.epsilon
+            if explore.any():
+                actions = np.array(actions, copy=True)
+                actions[explore] = np.random.choice(self.act_dim, size=int(explore.sum()))
         return actions
 
     @torch.no_grad()
     def _get_single_action(self, state):
-        return self.sample_net(torch.FloatTensor(np.array([state]))).cpu().numpy()[0]
+        state_v = torch.as_tensor(np.array([state]), dtype=torch.float32,
+                                  device=self._net_device())
+        return self.sample_net(state_v).cpu().numpy()[0]
 
 
 class AtariDQNCalculate(AlgoBaseCalculate):
@@ -199,8 +217,10 @@ class AtariDQNCalculate(AlgoBaseCalculate):
     def __init__(self, SHARE_MODEL: AtariDQNNet):
         super(AtariDQNCalculate, self).__init__()
         self.share_model = SHARE_MODEL
-        self.calculate_net = AtariDQNNet()
-        self.target_net = AtariDQNNet()
+        self.device = default_device(SHARE_MODEL)
+        self.calculate_net = AtariDQNNet().to(self.device)
+        self.target_net = AtariDQNNet().to(self.device)
+        self.target_net.load_state_dict(SHARE_MODEL.state_dict())
         self.exps_buffer = ExperienceBuffer(capacity=MAX_BUFFER_SIZE)
 
         self.gamma = TRAIN_CONFIG['GAMMA']
@@ -210,35 +230,35 @@ class AtariDQNCalculate(AlgoBaseCalculate):
         self.update_version = 0
 
     def generate_grads(self, samples, model_dict):
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples], dtype=np.bool_)
-
-        for state, action, reward, done, next_state in zip(
-            s_states[:-1], s_actions[:-1], s_rewards[:-1], s_dones[:-1], s_states[1:]
-        ):
-            self.exps_buffer.append(Experience(state, action, reward, done, next_state))
+        parsed = parse_dqn_samples(samples)
+        for i in range(len(parsed["states"])):
+            if not parsed["has_next"][i]:
+                continue
+            self.exps_buffer.append(Experience(
+                parsed["states"][i], parsed["actions"][i], parsed["rewards"][i],
+                bool(parsed["done"][i]), parsed["next_states"][i],
+                bool(parsed["terminated"][i]), bool(parsed["truncated"][i]),
+            ))
 
         if len(self.exps_buffer) < self.batch_size:
             raise ValueError("exps is not Enough")
 
+        train_version = int(model_dict['TRAIN_VERSION'])
         self.calculate_net.load_state_dict(self.share_model.state_dict())
-        if self.update_version % self.version_diff == 0:
+        if train_version % self.version_diff == 0:
             self.target_net.load_state_dict(self.calculate_net.state_dict())
 
         self.calculate_net.zero_grad()
 
         for _ in range(self.num_repeat):
-            b_states, b_actions, b_rewards, b_dones, b_next_states = self.exps_buffer.sample(self.batch_size)
+            (b_states, b_actions, b_rewards, b_dones, b_next_states,
+             b_terminated, b_truncated) = self.exps_buffer.sample_transitions(self.batch_size)
 
-            states_v = torch.FloatTensor(b_states)
-            actions_v = torch.tensor(b_actions)
-            # Atari 奖励未归一化时 Q 目标会爆炸（实测 q_loss≈1e5、裁剪前梯度范数≈2.5e7）。
-            # 标准做法：奖励截断到 [-1, 1]。
-            rewards_v = torch.FloatTensor(b_rewards).clamp(-1.0, 1.0)
-            next_states_v = torch.FloatTensor(b_next_states)
-            dones_v = torch.tensor(b_dones)
+            states_v = torch.as_tensor(b_states, dtype=torch.float32, device=self.device)
+            actions_v = torch.as_tensor(b_actions, dtype=torch.long, device=self.device)
+            rewards_v = torch.as_tensor(b_rewards, dtype=torch.float32, device=self.device).clamp(-1.0, 1.0)
+            next_states_v = torch.as_tensor(b_next_states, dtype=torch.float32, device=self.device)
+            terminated_v = torch.as_tensor(b_terminated, dtype=torch.bool, device=self.device)
 
             q_values = self.calculate_net.get_q_values(states_v)
             q_values = q_values.gather(1, actions_v.unsqueeze(-1)).squeeze(-1)
@@ -248,11 +268,13 @@ class AtariDQNCalculate(AlgoBaseCalculate):
                 expected_actions = torch.max(next_q_values, 1)[1]
                 target_next_q_values = self.target_net.get_q_values(next_states_v)
                 target_next_q_values = target_next_q_values.gather(1, expected_actions.unsqueeze(1)).squeeze(1)
-                target_next_q_values[dones_v] = 0.0
+                target_next_q_values[terminated_v] = 0.0
                 expected_q_values = rewards_v + self.gamma * target_next_q_values
 
             # Huber（smooth L1）比 MSE 对离群 TD 误差更稳，也是 Atari DQN 的常规选择。
             loss = F.smooth_l1_loss(q_values, expected_q_values) / self.num_repeat
+            if not bool(torch.isfinite(loss).all()):
+                raise FloatingPointError("Atari DQN loss is non-finite")
             loss.backward()
 
         grad_norm_preclip = self._clip_gradients()
@@ -263,8 +285,9 @@ class AtariDQNCalculate(AlgoBaseCalculate):
         grads = [
             param.grad.data.cpu().numpy()
             if param.grad is not None else None
-            for param in self.calculate_net.parameters()
+            for param in trainable_parameters(self.calculate_net)
         ]
+        validate_finite_gradients(grads, "dqn_atari")
         self.update_version += 1
         model_dict['trainer_metrics'] = {
             'q_loss': float(loss.item()),

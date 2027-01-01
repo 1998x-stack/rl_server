@@ -18,7 +18,7 @@ def test_sampler_loads_initial_version_zero_snapshot(monkeypatch):
     monkeypatch.setattr(sample, 'setup_seed', lambda: None)
     monkeypatch.setattr(sample, 'setup_signal_handlers', lambda: None)
     monkeypatch.setattr(sample, 'load_config', lambda *_: {
-        'training': {'env_name': 'DQNGymClassic'},
+        'training': {'env_name': 'DQNGymClassic', 'num_samplers': 1, 'num_trainers': 1},
         'redis': {
             'model': {'db': 0}, 'exps': {'db': 1},
         },
@@ -53,7 +53,7 @@ def test_sampler_sees_model_exit_flag_while_experience_queue_is_full(monkeypatch
     monkeypatch.setattr(sample, 'setup_seed', lambda: None)
     monkeypatch.setattr(sample, 'setup_signal_handlers', lambda: None)
     monkeypatch.setattr(sample, 'load_config', lambda *_: {
-        'training': {'env_name': 'DQNGymClassic'},
+        'training': {'env_name': 'DQNGymClassic', 'num_samplers': 1, 'num_trainers': 1},
         'redis': {'model': {'db': 0}, 'exps': {'db': 1}},
     })
     monkeypatch.setattr(sample, 'Log', MagicMock(from_config=lambda *_: log))

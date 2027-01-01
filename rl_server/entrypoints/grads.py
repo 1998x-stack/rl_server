@@ -6,7 +6,9 @@ import argparse
 from rl_server.utils.logging import Log
 from rl_server.utils.process import setup_seed, setup_signal_handlers
 from rl_server.config.loader import load_config
+from rl_server.config.schema import validate_config
 from rl_server.workers.grads_aggregator import GradsAggregator
+from rl_server.transport.redis_cache import build_connection_config
 
 
 def parse_args():
@@ -38,26 +40,15 @@ def main():
         os.path.abspath(os.path.dirname(__file__)), '..', 'config', 'default.yaml'
     )
     config = load_config(config_path, args.override)
+    validate_config(config)
 
     grads_log = Log.from_config(config, "grads_main")
 
     env_name = args.env_name or config.get('training', {}).get('env_name', 'DQNGymClassic')
 
     redis_cfg = config.get('redis', {})
-    grads_redis_config = {
-        'ip': redis_cfg.get('grads', {}).get('host', 'localhost'),
-        'port': str(redis_cfg.get('grads', {}).get('port', 6379)),
-        'db': str(redis_cfg.get('grads', {}).get('db', 2)),
-        'pw': redis_cfg.get('grads', {}).get('password', ''),
-        'namespace': redis_cfg.get('grads', {}).get('namespace', ''),
-    }
-    model_redis_config = {
-        'ip': redis_cfg.get('model', {}).get('host', 'localhost'),
-        'port': str(redis_cfg.get('model', {}).get('port', 6379)),
-        'db': str(redis_cfg.get('model', {}).get('db', 0)),
-        'pw': redis_cfg.get('model', {}).get('password', ''),
-        'namespace': redis_cfg.get('model', {}).get('namespace', ''),
-    }
+    grads_redis_config = build_connection_config(redis_cfg.get('grads', {}), default_db=2)
+    model_redis_config = build_connection_config(redis_cfg.get('model', {}), default_db=0)
 
     batch_count = config.get('training', {}).get('batch_update_grads_server', 10)
     max_gradient_lag = config.get('training', {}).get('max_gradient_lag', 'auto')
@@ -80,6 +71,13 @@ def main():
         max_gradient_lag=max_gradient_lag,
         log=grads_log
     )
+    try:
+        recovered = aggregator.grads_redis.recover_stale('grads')
+        if recovered:
+            grads_log.warning(
+                f"recovered {recovered} stale in-flight gradient messages on startup")
+    except Exception:
+        grads_log.exception("startup stale gradient recovery failed")
 
     aggregator.run()
 

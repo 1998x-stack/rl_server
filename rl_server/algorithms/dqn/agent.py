@@ -37,6 +37,7 @@ class DQNGymClassicAgent(AlgoBaseAgent):
     def sample_multi_envs(self, model_dict):
         """并行运行 ``NUM_STEPS`` 步，返回每个子环境一条转移序列（含 ``TRAIN_VERSION``）。"""
         exps = [[] for _ in range(self.num_envs)]
+        version = int(model_dict['TRAIN_VERSION'])
         for _ in range(self.num_steps):
             # 采样中途响应退出请求：否则一次 rollout（MuJoCo 数秒、MicroRTS 更久）
             # 期间 worker 无法退出，只能等满 grace 后被 terminate（env/JVM 清理全丢）。
@@ -44,12 +45,19 @@ class DQNGymClassicAgent(AlgoBaseAgent):
                 return None
             actions = self._get_sample_actions(self.states)
             for i in range(self.num_envs):
-                next_state_n, reward_n, done_n, truncated, _ = self.envs[i].step(actions[i])
-                if done_n or truncated:
-                    next_state_n = self.envs[i].reset()[0]
-
-                exps[i].append([self.states[i], actions[i], reward_n, done_n or truncated, model_dict['TRAIN_VERSION']])
-                self.states[i] = next_state_n
+                current_obs = self.states[i]
+                next_obs, reward_n, terminated_n, truncated_n, _ = self.envs[i].step(actions[i])
+                final_obs = np.asarray(next_obs).copy()
+                if terminated_n or truncated_n:
+                    reset_obs = self.envs[i].reset()[0]
+                    self.states[i] = np.asarray(reset_obs).copy()
+                else:
+                    self.states[i] = final_obs.copy()
+                exps[i].append([
+                    current_obs, actions[i], reward_n,
+                    bool(terminated_n or truncated_n), version,
+                    bool(terminated_n), bool(truncated_n), final_obs, version,
+                ])
 
         return exps
 
@@ -67,14 +75,12 @@ class DQNGymClassicAgent(AlgoBaseAgent):
                 return None
             action = self._get_single_action(self.states)
             next_state_n, reward_n, is_done, truncated, _ = self.envs.step(action)
-            if is_done or truncated:
-                next_state_n = self.envs.reset()[0]
-            self.states = next_state_n
             rewards.append(reward_n)
             actions.append(action)
-
             if is_done or truncated:
+                self.states = self.envs.reset()[0]
                 break
+            self.states = next_state_n
 
         step_record_dict['sum_rewards'] = np.sum(rewards)
         step_record_dict['average_mus'] = np.mean(actions)
@@ -83,18 +89,21 @@ class DQNGymClassicAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        """批量状态 -> 贪心或随机动作（训练探索）。"""
-        t_states = torch.from_numpy(np.asarray(states))
-        if np.random.random() > self.epsilon:
-            actions = self.sample_net(t_states)
-            actions = actions.cpu().numpy()
-        else:
-            actions = np.random.choice(self.ACT_DIM, size=t_states.shape[0])
+        """批量状态 -> 每个环境独立 epsilon-greedy 动作（训练探索）。"""
+        t_states = torch.as_tensor(np.asarray(states), dtype=torch.float32,
+                                   device=self._net_device())
+        actions = np.asarray(self.sample_net(t_states).cpu().numpy())
+        if self.epsilon > 0:
+            explore = np.random.random(size=t_states.shape[0]) < self.epsilon
+            if explore.any():
+                actions = np.array(actions, copy=True)
+                actions[explore] = np.random.choice(self.ACT_DIM, size=int(explore.sum()))
         return actions
 
     @torch.no_grad()
     def _get_single_action(self, state):
         """单状态贪心动作（标量或向量）。"""
-        action = self.sample_net(torch.from_numpy(np.asarray(state)))
-        action = action.cpu().numpy()
-        return action
+        state_v = torch.as_tensor(np.asarray(state), dtype=torch.float32,
+                                  device=self._net_device())
+        action = self.sample_net(state_v)
+        return action.cpu().numpy()

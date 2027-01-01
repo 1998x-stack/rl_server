@@ -86,15 +86,22 @@ class VectorTransitionAssembler:
             raise ValueError('Reward and boundary flags must have [N] shape')
         if not np.isfinite(obs).all() or not np.isfinite(rewards).all():
             raise ValueError('Nonfinite observations or rewards')
+        # Validate and build the whole batch against local state copies first;
+        # a rejected batch must not partially mutate the assembler.
+        new_current=self.current.copy()
+        new_steps=self.steps.copy()
+        new_episodes=self.episodes.copy()
+        new_reset_only=self.reset_only.copy()
+        new_needs_reset=self.needs_reset.copy()
         transitions=[]
         for i in range(n):
             if self.needs_reset[i]:
                 raise ValueError(f'Environment {i} requires manual reset')
             if self.mode=='next_step' and self.reset_only[i]:
-                self.current[i]=obs[i].copy()
-                self.reset_only[i]=False
-                self.episodes[i]+=1
-                self.steps[i]=0
+                new_current[i]=obs[i].copy()
+                new_reset_only[i]=False
+                new_episodes[i]+=1
+                new_steps[i]=0
                 continue
             finished=bool(terminal[i] or cutoff[i])
             next_true=obs[i]
@@ -116,14 +123,19 @@ class VectorTransitionAssembler:
                 run_id=self.run_id,
                 message_id=uuid4().hex,
             ))
-            self.current[i]=obs[i].copy()
-            self.steps[i]+=1
+            new_current[i]=obs[i].copy()
+            new_steps[i]+=1
             if finished:
                 if self.mode=='same_step':
-                    self.episodes[i]+=1
-                    self.steps[i]=0
+                    new_episodes[i]+=1
+                    new_steps[i]=0
                 elif self.mode=='next_step':
-                    self.reset_only[i]=True
+                    new_reset_only[i]=True
                 else:
-                    self.needs_reset[i]=True
+                    new_needs_reset[i]=True
+        self.current=new_current
+        self.steps=new_steps
+        self.episodes=new_episodes
+        self.reset_only=new_reset_only
+        self.needs_reset=new_needs_reset
         return transitions

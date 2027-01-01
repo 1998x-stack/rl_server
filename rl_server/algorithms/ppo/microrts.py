@@ -13,9 +13,12 @@ from gym_microrts import microrts_ai
 from gym_microrts.envs.vec_env import MicroRTSVecEnv
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.optim import assign_gradients, trainable_parameters
+from rl_server.core.optim import assign_gradients, trainable_parameters, validate_finite_gradients
+from rl_server.core.ppo_utils import compute_gae_tensors
 
 # Training parameters
+ALGORITHM_REVISION = "microrts-v2"
+
 TRAIN_CONFIG = dict()
 TRAIN_CONFIG['GAE_LAMBDA'] = 0.95
 TRAIN_CONFIG['GAMMA'] = 0.99
@@ -40,7 +43,7 @@ MODEL_CONFIG['OBS_SPACE'] = (10, 10, 27)
 MODEL_CONFIG['ACTION_SHAPE'] = [100, 6, 4, 4, 4, 4, 7, 49]
 # 分段动作空间各段的长度（用于把拼接的 mask 切回每段）。
 ACTION_SPACE = list(MODEL_CONFIG['ACTION_SHAPE'])
-MODEL_CONFIG['DEVICE'] = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+MODEL_CONFIG['DEVICE'] = torch.device('cpu')
 
 
 class MaskedCategorical(Categorical):
@@ -73,19 +76,19 @@ class MaskedCategorical(Categorical):
             for t in tensors:
                 if isinstance(t, torch.Tensor):
                     return t.device
-            return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            return torch.device('cpu')
         return torch.device(device)
 
     def _process_masks(self, masks):
         if masks is None:
-            return torch.tensor([], device=self.device)
+            return None
         return masks.to(self.device).bool()
 
     def _validate_input_shapes(self, logits, probs, masks):
         base_tensor = logits if logits is not None else probs
         if base_tensor is None:
             raise ValueError("Must provide logits or probs")
-        if masks.ndim != base_tensor.ndim:
+        if masks is not None and masks.ndim != base_tensor.ndim:
             raise ValueError(
                 f"Mask dimension mismatch: input shape {base_tensor.shape} vs mask shape {masks.shape}"
             )
@@ -95,6 +98,8 @@ class MaskedCategorical(Categorical):
             clamped_logits = logits.to(self.device)
             # Replace NaN with a large negative value so masked softmax doesn't error
             clamped_logits = torch.nan_to_num(clamped_logits, nan=-1e9)
+            if self.action_masks is None:
+                return clamped_logits
             masked = torch.where(
                 self.action_masks,
                 clamped_logits,
@@ -106,11 +111,17 @@ class MaskedCategorical(Categorical):
             return masked
         elif probs is not None:
             clamped_probs = probs.to(self.device)
-            return torch.where(
+            if self.action_masks is None:
+                return torch.log(clamped_probs + 1e-8)
+            masked = torch.where(
                 self.action_masks,
                 torch.log(clamped_probs + 1e-8),
                 torch.tensor(-torch.inf, device=self.device)
             )
+            all_masked = ~self.action_masks.any(dim=-1)
+            if all_masked.any():
+                masked[all_masked] = torch.log(clamped_probs[all_masked] + 1e-8)
+            return masked
         else:
             raise RuntimeError("Logic error, check initialization parameters")
 
@@ -125,21 +136,22 @@ class MaskedCategorical(Categorical):
         if self.action_masks is None or self.action_masks.numel() == 0:
             return super().entropy()
 
-        masks = self.action_masks
+        # `self.logits` is the exact distribution used for sampling: all-masked
+        # rows already fell back to the original finite logits in __init__.
         logits = self.logits
-        all_masked = ~masks.any(dim=-1, keepdim=True)
-        if bool(all_masked.any()):
-            # 与 _apply_action_masks 一致：整行全掩时退回原始 logits，保持梯度有限。
-            logits = torch.where(all_masked.expand_as(logits),
-                                 torch.zeros_like(logits), logits)
         log_probs = torch.log_softmax(logits, dim=-1)
-        # -inf 只可能来自被掩掉的动作；它们对熵没有贡献，但会让反向传播产生 NaN。
+        # -inf only marks masked-out actions; contribute zero and keep gradients finite.
         log_probs = torch.where(torch.isfinite(log_probs), log_probs,
                                 torch.zeros_like(log_probs))
         return -(log_probs.exp() * log_probs).sum(dim=-1)
 
     def argmax(self):
-        return (self.probs * self.action_masks).argmax(dim=-1)
+        if self.action_masks is None or self.action_masks.numel() == 0:
+            return super().argmax()
+        has_any_mask = self.action_masks.any(dim=-1, keepdim=True)
+        masked_probs = self.probs.masked_fill(~self.action_masks, -1.0)
+        probs = torch.where(has_any_mask, masked_probs, self.probs)
+        return probs.argmax(dim=-1)
 
 
 class MicroRTSNet(AlgoBaseNet):
@@ -196,6 +208,7 @@ class MicroRTSAgent(AlgoBaseAgent):
     """``MicroRTSVecEnv`` 上并行 rollout，支持 checker 统计与 TB 风格日志。"""
 
     def __init__(self, sample_net, is_checker=False):
+        super(MicroRTSAgent, self).__init__()
         self.model_config = MODEL_CONFIG
         self.sample_net = sample_net
         self.num_check_single_envs = 16
@@ -298,10 +311,19 @@ class MicroRTSAgent(AlgoBaseAgent):
                 self.steps = self.steps + 1
                 unit_mask = np.array(self.env.vec_client.getUnitLocationMasks()).reshape(self.num_envs, -1)
                 with torch.no_grad():
-                    action, mask, prob = self.get_action(states=torch.Tensor(self.obs), type_masks=unit_mask)
+                    device = next(self.sample_net.parameters()).device
+                    action, mask, prob = self.get_action(
+                        states=torch.as_tensor(np.asarray(self.obs), dtype=torch.float32, device=device),
+                        type_masks=unit_mask)
                     next_obs, rs, done, _ = self.env.step(action.T)
+                    version = int(model_dict['TRAIN_VERSION'])
                     for i in range(self.num_envs):
-                        exps[i].append([self.obs[i], action.T[i], rs[i], mask[i], done[i], prob.T[i], model_dict['TRAIN_VERSION']])
+                        final_obs = np.asarray(next_obs[i]).copy()
+                        terminated = bool(done[i])
+                        exps[i].append([
+                            self.obs[i], action.T[i], rs[i], mask[i], terminated,
+                            prob.T[i], version, terminated, False, final_obs, version,
+                        ])
                 self.obs = next_obs
         return exps
 
@@ -318,7 +340,10 @@ class MicroRTSAgent(AlgoBaseAgent):
                 return None
             unit_mask = np.array(self.env.vec_client.getUnitLocationMasks()).reshape(self.num_check_single_envs, -1)
             with torch.no_grad():
-                action = self._get_single_action(states=torch.Tensor(self.obs), type_masks=unit_mask)
+                device = next(self.sample_net.parameters()).device
+                action = self._get_single_action(
+                    states=torch.as_tensor(np.asarray(self.obs), dtype=torch.float32, device=device),
+                    type_masks=unit_mask)
                 next_obs, rs, done, _ = self.env.step(action.T)
                 self.rewards.append(sum(rs) / len(rs))
                 self.total_rewards = self.total_rewards + rs[0]
@@ -358,71 +383,110 @@ class MicroRTSCalculate(AlgoBaseCalculate):
         self.calculate_net = MicroRTSNet().to(self.device)
 
     def generate_grads(self, samples, model_dict):
-
         self.calculate_net.load_state_dict(self.share_model.state_dict())
         train_version = model_dict['TRAIN_VERSION']
         ent_coef = self.train_config['ENT_COEF']
         vf_coef = self.train_config['VLAUE_COEF']
 
-        len_samples = len(samples)
-        dones = torch.zeros((len_samples,)).to(device=self.device)
-        rewards = torch.zeros((len_samples,)).to(device=self.device)
-        b_states = torch.zeros((len_samples,) + self.model_config['OBS_SPACE']).to(device=self.device)
-        b_actions = torch.zeros((len_samples, len(self.model_config['ACTION_SHAPE']))).to(device=self.device)
-        b_masks = torch.ones((len_samples, sum(self.model_config['ACTION_SHAPE']))).to(device=self.device)
-        b_log_probs = torch.zeros((len_samples, len(self.model_config['ACTION_SHAPE']))).to(device=self.device)
+        rows = list(samples)
+        len_samples = len(rows)
+        if len_samples < 2:
+            raise ValueError("MicroRTS requires at least two transitions")
+        extended = all(len(row) >= 11 for row in rows)
+        state_shape = tuple(self.model_config['OBS_SPACE'])
+        action_slots = len(self.model_config['ACTION_SHAPE'])
+        mask_dim = sum(self.model_config['ACTION_SHAPE'])
+
+        b_states = torch.zeros((len_samples,) + state_shape,
+                               device=self.device, dtype=torch.float32)
+        b_actions = torch.zeros((len_samples, action_slots),
+                                device=self.device, dtype=torch.float32)
+        b_masks = torch.ones((len_samples, mask_dim),
+                             device=self.device, dtype=torch.float32)
+        b_log_probs = torch.zeros((len_samples, action_slots),
+                                  device=self.device, dtype=torch.float32)
+        rewards = torch.zeros((len_samples,), device=self.device, dtype=torch.float32)
+        terminated = torch.zeros((len_samples,), device=self.device, dtype=torch.bool)
+        truncated = torch.zeros((len_samples,), device=self.device, dtype=torch.bool)
+        next_states = []
+
+        for i, row in enumerate(rows):
+            b_states[i] = torch.as_tensor(row[0], dtype=torch.float32, device=self.device)
+            b_actions[i] = torch.as_tensor(row[1], dtype=torch.float32, device=self.device)
+            rewards[i] = float(np.asarray(row[2]).reshape(-1)[0])
+            b_masks[i] = torch.as_tensor(row[3], dtype=torch.float32, device=self.device)
+            done_legacy = bool(np.asarray(row[4]).reshape(-1)[0])
+            b_log_probs[i] = torch.as_tensor(row[5], dtype=torch.float32, device=self.device)
+            if extended:
+                terminated[i] = bool(row[7])
+                truncated[i] = bool(row[8])
+                next_states.append(np.asarray(row[9], dtype=np.float32))
+            else:
+                terminated[i] = done_legacy
+                truncated[i] = False
+                next_states.append(np.asarray(row[0], dtype=np.float32))
+
+        new_log_prob, entropy, new_values = self.get_prob_entropy_value(
+            b_states, actions=b_actions.T, masks=b_masks)
 
         gamma = self.train_config['GAMMA']
         gae_lambda = self.train_config['GAE_LAMBDA']
-
-        for i in range(len_samples):
-            b_states[i] = torch.Tensor(samples[i][0]).to(device=self.device)
-            b_actions[i] = torch.Tensor(samples[i][1]).to(device=self.device)
-            rewards[i] = torch.Tensor(np.array(samples[i][2]).reshape(-1, 1)).to(device=self.device)
-            b_masks[i] = torch.Tensor(samples[i][3]).to(device=self.device)
-            dones[i] = torch.Tensor(np.array(samples[i][4]).reshape(-1, 1)).to(device=self.device)
-            b_log_probs[i] = torch.Tensor(np.array(samples[i][5])).to(device=self.device)
-
-        new_log_prob, entropy, new_values = self.get_prob_entropy_value(b_states, actions=b_actions.T, masks=b_masks)
         with torch.no_grad():
-            last_gae_lam = 0
-            b_advantages = torch.zeros((len_samples,)).to(device=self.device)
-            b_returns = torch.zeros((len_samples,)).to(device=self.device)
-            for t in reversed(range(len_samples - 1)):
-                next_non_terminal = 1.0 - dones[t]
-                delta = rewards[t] + gamma * new_values[t + 1] * next_non_terminal - new_values[t]
-                b_advantages[t] = last_gae_lam = delta + gamma * gae_lambda * next_non_terminal * last_gae_lam
-                b_returns[t] = b_advantages[t] + new_values[t]
+            values_flat = new_values.reshape(-1)
+            if extended:
+                t_next_states = torch.as_tensor(
+                    np.asarray(next_states), dtype=torch.float32, device=self.device)
+                _, next_values_full = self.calculate_net(t_next_states)
+                next_values_flat = next_values_full.reshape(-1)
+            else:
+                # Legacy samples carry no explicit next observation.
+                next_values_flat = torch.zeros_like(values_flat)
+                if len_samples > 1:
+                    next_values_flat[:-1] = values_flat[1:]
+                terminated[-1] = True
+            advantages, returns = compute_gae_tensors(
+                rewards, values_flat, next_values_flat, terminated, truncated,
+                gamma, gae_lambda)
+            b_returns = returns
 
-        b_advantages = b_advantages.reshape(-1, 1)
-        new_log_prob = new_log_prob.to(self.model_config['DEVICE'])
-        entropy = entropy.to(self.model_config['DEVICE'])
-        # 掩码动作的 log_prob 可能是 -inf：一旦参与 exp(-inf - -inf) 就是 NaN，
-        # 因此先把两边的 log_prob 夹到有限下界（只影响被掩掉的非法动作）。
+        b_advantages = advantages.reshape(-1, 1)
+        new_log_prob = new_log_prob.to(self.device)
+        entropy = entropy.to(self.device)
         log_prob_floor = -20.0
         new_log_prob = torch.nan_to_num(new_log_prob, nan=log_prob_floor,
                                         neginf=log_prob_floor).clamp(min=log_prob_floor, max=0.0)
         b_log_probs = torch.nan_to_num(b_log_probs, nan=log_prob_floor,
                                        neginf=log_prob_floor).clamp(min=log_prob_floor, max=0.0)
-        ratio1 = (new_log_prob - b_log_probs).exp()
-        ratio2 = (new_log_prob.sum(1) - b_log_probs.sum(1)).exp().reshape(-1, 1).expand_as(ratio1)
+        ratio1 = (new_log_prob - b_log_probs).clamp(-20.0, 20.0).exp()
+        ratio2 = (new_log_prob.sum(1) - b_log_probs.sum(1)).clamp(-20.0, 20.0).exp().reshape(-1, 1).expand_as(ratio1)
         ratio3 = (ratio1 + ratio2) / 2
 
         pg_loss3 = self.get_pg_loss(ratio3, b_advantages)
-
         pg_loss = -pg_loss3.mean()
         entropy_loss = -entropy.mean()
-        v_loss = ((new_values - b_returns) ** 2).mean()
+        v_loss = ((new_values.reshape(-1) - b_returns) ** 2).mean()
         loss = pg_loss + ent_coef * entropy_loss + v_loss * vf_coef
+        if not bool(torch.isfinite(loss).all()):
+            raise FloatingPointError("MicroRTS loss is non-finite")
         self.calculate_net.zero_grad()
         loss.backward()
 
         grads = [
             param.grad.data.cpu().numpy()
             if param.grad is not None else None
-            for param in self.calculate_net.parameters()
+            for param in trainable_parameters(self.calculate_net)
         ]
-
+        validate_finite_gradients(grads, "microrts")
+        total_norm = 0.0
+        for param in trainable_parameters(self.calculate_net):
+            if param.grad is not None:
+                total_norm += float(param.grad.data.norm(2).item()) ** 2
+        model_dict['trainer_metrics'] = {
+            'policy_loss': float(pg_loss.item()),
+            'value_loss': float(v_loss.item()),
+            'entropy': float(entropy_loss.item()),
+            'gradient_norm': total_norm ** 0.5,
+        }
         return [grads], train_version
 
     def get_prob_entropy_value(self, states, actions, masks, action_space=None):

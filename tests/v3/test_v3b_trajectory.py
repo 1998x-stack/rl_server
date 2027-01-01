@@ -60,3 +60,30 @@ def test_invalid_rollout_shape_rejected():
     with pytest.raises(ValueError):
       RolloutBatch(np.ones((3,2)),np.zeros((3,1)),np.zeros((3,2)),
         np.zeros((3,2),bool),np.zeros((3,2),bool),np.ones((3,2),bool),np.zeros((3,2),int))
+
+def test_compute_gae_matches_explicit_reference_loop():
+    rng=np.random.default_rng(123)
+    t_len,n_envs=9,4
+    rewards=rng.standard_normal((t_len,n_envs)).astype(np.float32)
+    values=rng.standard_normal((t_len,n_envs)).astype(np.float32)
+    next_values=rng.standard_normal((t_len,n_envs)).astype(np.float32)
+    terminated=rng.random((t_len,n_envs))<0.2
+    truncated=rng.random((t_len,n_envs))<0.15
+    valid=rng.random((t_len,n_envs))<0.85
+    valid[0,0]=True
+    rollout=RolloutBatch(rewards,values,next_values,terminated,truncated,valid,
+                         np.zeros((t_len,n_envs),dtype=int))
+    gamma,lam=0.9,0.8
+    advantages,returns=compute_gae(rollout,gamma=gamma,lam=lam)
+    ref=np.zeros_like(rewards,dtype=np.float64)
+    following=np.zeros(n_envs,dtype=np.float64)
+    for t in range(t_len-1,-1,-1):
+        delta=(rewards[t].astype(np.float64)
+               +gamma*(~terminated[t])*next_values[t].astype(np.float64)
+               -values[t].astype(np.float64))
+        can_continue=(~terminated[t])&(~truncated[t])&valid[t]
+        following=np.where(valid[t],delta+gamma*lam*can_continue*following,0.0)
+        ref[t]=following
+    ref_returns=np.where(valid,ref+values,0.0)
+    np.testing.assert_array_equal(advantages,ref.astype(np.float32))
+    np.testing.assert_array_equal(returns,ref_returns.astype(np.float32))

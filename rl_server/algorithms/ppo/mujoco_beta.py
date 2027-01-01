@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """MuJoCo 连续控制上的 PPO：Beta 分布策略（有界动作）与价值网络。
 """
+import os
+
 import torch
 import torch.nn as nn
 import gymnasium as gym
@@ -11,8 +13,11 @@ from torch.distributions.beta import Beta
 from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
+from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters, validate_finite_gradients
+from rl_server.core.ppo_utils import compute_gae_tensors, parse_transition_samples, safe_log_ratio
 from rl_server.core.noisy import NoisyLinear, GradCoef
+
+ALGORITHM_REVISION = "ppo-beta-v2"
 
 TRAIN_ENVS = {
     'Swimmer': SimpleNamespace(**{
@@ -20,6 +25,13 @@ TRAIN_ENVS = {
         'OBS_DIM': 8,
         'ACT_DIM': 2,
         'HIDDEN_DIM': 32,
+        'USE_NOISE': True
+    }),
+    'InvertedPendulum': SimpleNamespace(**{
+        'ENV_NAME': "InvertedPendulum-v4",
+        'OBS_DIM': 4,
+        'ACT_DIM': 1,
+        'HIDDEN_DIM': 64,
         'USE_NOISE': True
     }),
     'HalfCheetah': SimpleNamespace(**{
@@ -101,7 +113,15 @@ TRAIN_ENVS = {
     })
 }
 
-current_env_name = 'Swimmer'
+def _select_env(default: str) -> str:
+    selected = os.environ.get('RL_MUJOCO_ENV', default)
+    if selected not in TRAIN_ENVS:
+        raise ValueError(
+            f"Unknown RL_MUJOCO_ENV={selected!r}; supported={sorted(TRAIN_ENVS)}")
+    return selected
+
+
+current_env_name = _select_env('Swimmer')
 
 # Training parameters
 TRAIN_CONFIG = dict()
@@ -116,15 +136,15 @@ TRAIN_CONFIG['LEARNING_RATE'] = 2.5e-4
 TRAIN_CONFIG['RATIO_COEF'] = 1
 # Ablation: which ratio/pg_loss variant to use for final policy gradient
 # 'mixed' (default), 'discrete', 'prod', 'avg_discrete_prod'
-TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'mixed'
+TRAIN_CONFIG['PPO_LOSS_TYPE'] = 'prod'
 
 # Model and environment config
 MODEL_CONFIG = dict()
 MODEL_CONFIG['NUM_ENVS'] = 32
 MODEL_CONFIG['NUM_STEPS'] = 1000
-MODEL_CONFIG['OBS_SPACE'] = (8,)
-MODEL_CONFIG['ACTION_SHAPE'] = Box(-1.0, 1.0, (6,), np.float32)
-MODEL_CONFIG['DEVICE'] = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+MODEL_CONFIG['OBS_SPACE'] = (TRAIN_ENVS[current_env_name].OBS_DIM,)
+MODEL_CONFIG['ACTION_SHAPE'] = Box(-1.0, 1.0, (TRAIN_ENVS[current_env_name].ACT_DIM,), np.float32)
+MODEL_CONFIG['DEVICE'] = torch.device('cpu')
 MODEL_CONFIG['MAX_ACTION'] = 1.0
 
 
@@ -260,6 +280,7 @@ class MujocoBetaAgent(AlgoBaseAgent):
 
     def sample_multi_envs(self, model_dict):
         exps = [[] for _ in range(self.num_envs)]
+        version = int(model_dict['TRAIN_VERSION'])
         for _ in range(self.num_steps):
             # 采样中途响应退出请求：否则一次 rollout（MuJoCo 数秒、MicroRTS 更久）
             # 期间 worker 无法退出，只能等满 grace 后被 terminate（env/JVM 清理全丢）。
@@ -267,12 +288,19 @@ class MujocoBetaAgent(AlgoBaseAgent):
                 return None
             sample_acitons, actions, log_probs = self._get_sample_actions(self.states)
             for i in range(self.num_envs):
-                next_state_n, reward_n, done_n, truncated, _ = self.envs[i].step(actions[i])
-                if done_n:
-                    next_state_n = self.envs[i].reset()[0]
-
-                exps[i].append([self.states[i], sample_acitons[i], reward_n, done_n, log_probs[i], model_dict['TRAIN_VERSION']])
-                self.states[i] = next_state_n
+                current_obs = self.states[i]
+                next_obs, reward_n, terminated_n, truncated_n, _ = self.envs[i].step(actions[i])
+                final_obs = np.asarray(next_obs).copy()
+                if terminated_n or truncated_n:
+                    reset_obs = self.envs[i].reset()[0]
+                    self.states[i] = np.asarray(reset_obs).copy()
+                else:
+                    self.states[i] = final_obs.copy()
+                exps[i].append([
+                    current_obs, sample_acitons[i], reward_n,
+                    bool(terminated_n or truncated_n), log_probs[i], version,
+                    bool(terminated_n), bool(truncated_n), final_obs, version,
+                ])
 
         return exps
 
@@ -293,7 +321,7 @@ class MujocoBetaAgent(AlgoBaseAgent):
                 return None
             mu, entropy, log_prob = self._get_single_action(self.states)
             next_state_n, reward_n, is_done, truncated, _ = self.envs.step(mu)
-            if is_done:
+            if is_done or truncated:
                 next_state_n = self.envs.reset()[0]
             self.states = next_state_n
             rewards.append(reward_n)
@@ -302,7 +330,7 @@ class MujocoBetaAgent(AlgoBaseAgent):
             log_probs.append(log_prob)
 
             steps += 1
-            if is_done:
+            if is_done or truncated:
                 break
 
         step_record_dict['sum_rewards'] = np.sum(rewards)
@@ -314,13 +342,15 @@ class MujocoBetaAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        states_v = torch.Tensor(np.array(states))
+        states_v = torch.as_tensor(np.array(states), dtype=torch.float32,
+                                   device=self._net_device())
         sample_acitons, actions, log_probs = self.sample_net.get_sample_data(states_v)
         return sample_acitons.cpu().numpy(), actions.cpu().numpy(), log_probs.cpu().numpy()
 
     @torch.no_grad()
     def _get_single_action(self, state):
-        state_v = torch.Tensor(np.array(state))
+        state_v = torch.as_tensor(np.array(state), dtype=torch.float32,
+                                  device=self._net_device())
         mu, entropy, log_prob = self.sample_net.get_check_data(state_v)
         return mu.cpu().numpy(), entropy.cpu().numpy(), log_prob.cpu().numpy()
 
@@ -346,52 +376,46 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
         ent_coef = self.train_config['ENT_COEF']
         ratio_coef = TRAIN_CONFIG['RATIO_COEF']
 
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples])
-        s_log_probs = np.array([s[4] for s in samples])
+        parsed = parse_transition_samples(samples)
+        t_states = torch.as_tensor(parsed["states"], dtype=torch.float32, device=self.device)
+        t_actions = torch.as_tensor(parsed["actions"], dtype=torch.float32, device=self.device)
+        old_log_probs = torch.as_tensor(parsed["log_probs"], dtype=torch.float32,
+                                        device=self.device)
 
-        t_states = torch.Tensor(s_states).to(self.device)
-        t_actions = torch.Tensor(s_actions).to(self.device)
-        old_log_probs = torch.Tensor(s_log_probs).to(self.device)
-
+        self.calculate_net.to(self.device)
         self.calculate_net.load_state_dict(self.share_model.state_dict())
         t_new_values, t_new_log_probs, t_entropys = self.calculate_net.get_calculate_data(t_states, t_actions)
 
         with torch.no_grad():
-            rewards_t = torch.from_numpy(s_rewards[:-1]).float().to(self.device)
-            dones_t = torch.from_numpy(s_dones[:-1]).to(self.device).bool()
-            values_t = t_new_values[:-1].squeeze(-1)
-            next_values_t = t_new_values[1:].squeeze(-1)
+            rewards_t = torch.as_tensor(parsed["rewards"], dtype=torch.float32,
+                                        device=self.device)
+            terminated_t = torch.as_tensor(parsed["terminated"], dtype=torch.bool,
+                                           device=self.device)
+            truncated_t = torch.as_tensor(parsed["truncated"], dtype=torch.bool,
+                                          device=self.device)
+            has_next_t = torch.as_tensor(parsed["has_next"], dtype=torch.bool,
+                                         device=self.device)
+            next_states_t = torch.as_tensor(parsed["next_states"], dtype=torch.float32,
+                                            device=self.device)
+            values_t = t_new_values.squeeze(-1)
+            next_values_t = self.calculate_net.value(next_states_t).squeeze(-1)
+            next_values_t = torch.where(has_next_t, next_values_t,
+                                        torch.zeros_like(next_values_t))
+            advantages, returns = compute_gae_tensors(
+                rewards_t, values_t, next_values_t, terminated_t, truncated_t,
+                gamma, gae_lambda,
+            )
+            t_advantages = advantages.unsqueeze(-1).expand_as(t_new_log_probs)
+            t_returns = returns.unsqueeze(-1)
 
-            deltas = rewards_t + gamma * next_values_t - values_t
-            deltas[dones_t] = rewards_t[dones_t] - values_t[dones_t]
+        # discrete ratio (clamped/fail-closed on non-finite log-probs)
+        ratio1 = safe_log_ratio(t_new_log_probs, old_log_probs)
 
-            advantages = torch.zeros(len(deltas) + 1, device=self.device)
-            gae = 0.0
-            for t in reversed(range(len(deltas))):
-                gae = deltas[t] + gamma * gae_lambda * (~dones_t[t]).float() * gae
-                advantages[t] = gae
+        # standard joint-action ratio exp(sum logp_new - sum logp_old)
+        joint_ratio = safe_log_ratio(t_new_log_probs.sum(1), old_log_probs.sum(1))
+        ratio2 = joint_ratio.reshape(-1, 1).expand_as(ratio1)
 
-            t_advantages = advantages.unsqueeze(-1)
-            values_full = torch.cat([values_t, torch.zeros(1, device=self.device)])
-            t_returns = (advantages + values_full).unsqueeze(-1)
-
-        t_advantages = t_advantages.reshape(-1, 1).expand_as(t_new_log_probs)
-        t_returns = t_returns.reshape(-1, 1)
-
-        t_new_log_probs = t_new_log_probs.to(self.device)
-        old_log_probs = old_log_probs.to(self.device)
-
-        # discrete ratio
-        ratio1 = torch.exp(t_new_log_probs - old_log_probs)
-
-        # prod ratio
-        ratio2 = ratio1.prod(1, keepdim=True).expand_as(ratio1)
-        ratio2 = GradCoef.apply(ratio2, 1.0 / ratio2.shape[1])
-
-        # mixed ratio
+        # legacy mixed ablation (non-default)
         ratio3 = (GradCoef.apply(ratio1, ratio_coef) + GradCoef.apply(ratio2, 2.0 - ratio_coef)) / 2
 
         # --- Ablation: pg_loss variants (controlled by TRAIN_CONFIG['PPO_LOSS_TYPE']) ---
@@ -400,7 +424,7 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
         pg_loss3 = self.get_pg_loss(ratio3, t_advantages)  # mixed (default)
         pg_loss4 = (pg_loss1 + pg_loss2) / 2               # avg discrete+prod
 
-        loss_type = self.train_config.get('PPO_LOSS_TYPE', 'mixed')
+        loss_type = self.train_config.get('PPO_LOSS_TYPE', 'prod')
         pg_loss_map = {
             'discrete': pg_loss1,
             'prod': pg_loss2,
@@ -414,6 +438,8 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
         e_loss = -torch.mean(t_entropys) * ent_coef
 
         loss = pg_loss + v_loss + e_loss
+        if not torch.isfinite(loss):
+            raise FloatingPointError("PPO Beta loss is non-finite")
 
         self.calculate_net.zero_grad()
 
@@ -424,6 +450,7 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
             if param.grad is not None else None
             for param in trainable_parameters(self.calculate_net)
         ]
+        validate_finite_gradients(grads, "ppo_beta")
 
         total_norm = 0.0
         for param in self.calculate_net.parameters():

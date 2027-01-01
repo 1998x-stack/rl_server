@@ -8,6 +8,7 @@
 2. **不可训练参数**（例如 SAC 的目标 critic）不能进入梯度聚合：聚合契约要求
    ``len(grads) == len(params)``，混进目标网络会让整批梯度因长度不匹配被拒。
 """
+import copy
 from typing import Iterable, List, Sequence
 
 import numpy as np
@@ -46,7 +47,17 @@ def assign_gradients(params: Sequence[torch.nn.Parameter], grads: Sequence) -> i
     if len(params) != len(grads):
         raise ValueError(f"gradient count {len(grads)} != parameter count {len(params)}")
     for param, grad in zip(params, grads):
-        param.grad = torch.as_tensor(np.asarray(grad), dtype=torch.float32).clone()
+        if isinstance(grad, torch.Tensor):
+            tensor = grad.detach().to(device=param.device, dtype=param.dtype).clone()
+        else:
+            tensor = torch.as_tensor(
+                np.asarray(grad), dtype=param.dtype, device=param.device
+            ).clone()
+        if tuple(tensor.shape) != tuple(param.shape):
+            raise ValueError(
+                f"gradient shape {tuple(tensor.shape)} != parameter shape {tuple(param.shape)}"
+            )
+        param.grad = tensor
     return len(params)
 
 
@@ -98,3 +109,92 @@ def default_device(model: torch.nn.Module) -> torch.device:
     for param in model.parameters():
         return param.device
     return torch.device('cpu')
+
+
+def _clone_state_value(value):
+    """Clone optimizer state dicts faster than copy.deepcopy on tensors."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    if isinstance(value, dict):
+        return {key: _clone_state_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_state_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_state_value(item) for item in value)
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return value
+    return copy.deepcopy(value)
+
+
+def snapshot_training_state(model: torch.nn.Module):
+    """Snapshot model weights and cached optimizer state for rollback."""
+    state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    opt_states = {}
+    cache = getattr(model, '_rl_optimizers', None)
+    if isinstance(cache, dict):
+        for name, entry in cache.items():
+            try:
+                fingerprint, optimizer = entry
+                opt_states[name] = (fingerprint, _clone_state_value(optimizer.state_dict()))
+            except Exception:
+                continue
+    return state, opt_states
+
+
+def restore_training_state(model: torch.nn.Module, snapshot) -> bool:
+    """Best-effort restore of weights and optimizer moments. Returns success."""
+    state, opt_states = snapshot
+    ok = True
+    try:
+        model.load_state_dict(state)
+    except Exception:
+        ok = False
+    cache = getattr(model, '_rl_optimizers', None)
+    if isinstance(cache, dict):
+        for name in list(cache.keys()):
+            if name not in opt_states:
+                cache.pop(name, None)
+        for name, (fingerprint, state_dict) in opt_states.items():
+            entry = cache.get(name)
+            if entry is None:
+                continue
+            try:
+                stored_fp, optimizer = entry
+                if stored_fp == fingerprint:
+                    optimizer.load_state_dict(state_dict)
+            except Exception:
+                cache.pop(name, None)
+                ok = False
+    return ok
+
+
+def parameters_are_finite(model: torch.nn.Module) -> bool:
+    try:
+        return all(bool(np.isfinite(p.detach().cpu().numpy()).all())
+                   for p in model.parameters())
+    except Exception:
+        return False
+
+
+def apply_update_atomic(model: torch.nn.Module, version: int, grads_buffer) -> None:
+    """Apply an optimizer update or roll back on exception/non-finite result."""
+    snapshot = snapshot_training_state(model)
+    try:
+        model.update_state(version, grads_buffer)
+        if not parameters_are_finite(model):
+            raise FloatingPointError("optimizer update produced non-finite parameters")
+    except Exception:
+        restore_training_state(model, snapshot)
+        raise
+
+
+def validate_finite_gradients(grads, context: str = "gradients") -> None:
+    """Fail closed when a gradient is missing or contains NaN/Inf."""
+    if grads is None:
+        raise FloatingPointError(f"{context}: gradient list is None")
+    for index, grad in enumerate(grads):
+        if grad is None:
+            raise FloatingPointError(f"{context}: gradient[{index}] is None")
+        array = np.asarray(grad)
+        if not np.isfinite(array).all():
+            raise FloatingPointError(f"{context}: gradient[{index}] is non-finite")
