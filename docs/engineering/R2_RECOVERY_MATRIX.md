@@ -1,6 +1,6 @@
 # R2 Recovery Matrix
 
-Derived from authoritative ledger `.state/recovery.sqlite3` at 2027-01-01T16:46:15Z.
+Derived from authoritative ledger `.state/recovery.sqlite3` at 2027-01-01T16:46:18Z.
 
 ## Provenance note
 
