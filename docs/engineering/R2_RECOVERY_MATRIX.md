@@ -1,6 +1,6 @@
 # Recovery Matrix (R2 + V3.0 Release)
 
-Derived from authoritative ledger `.state/recovery.sqlite3` at 2027-01-01T18:50:51Z.
+Derived from authoritative ledger `.state/recovery.sqlite3` at 2027-01-01T18:54:21Z.
 
 ## Provenance note
 
@@ -12,9 +12,9 @@ defects plus 1 validation-discovered defect (R2-050). V3-* rows are the V3.0 rel
 verification/toolchain/performance/release phase entries; every row carries provenance
 in `description` or `evidence`; archive-derived IDs are not silently mixed with new findings.
 
-Current status counts: `{'CLOSED': 61, 'TERMINAL': 1, 'DISCOVERED': 3}`
+Current status counts: `{'CLOSED': 63, 'TERMINAL': 1, 'DISCOVERED': 1}`
 
-Open P0: `['V3-006', 'V3-007', 'V3-008']`
+Open P0: `['V3-008']`
 
 ## Issues (all ledger rows, R2 + V3)
 
@@ -78,8 +78,8 @@ Open P0: `['V3-006', 'V3-007', 'V3-008']`
 | V3-003 | P1 | 1 | toolchain | CLOSED | Record mypy baseline and reduce real type errors without ignores | mypy.ini,rl_server,scripts | c8f676ccc9b11eb0228e3e41f94330f6830d0ec0 |  |
 | V3-004 | P1 | 1 | performance | CLOSED | Core microbenchmark harness and before/after baseline | scripts/bench_core.py,docs/engineering/OPTIMIZATION_LOG.md | bfa0aa914ddcf0d45f15eaba31a2540ce8bdbc4c |  |
 | V3-005 | P1 | 1 | performance | CLOSED | Systematic measured optimizations without quality regression | rl_server,docs/engineering/OPTIMIZATION_LOG.md | 619a9910ef99a99c17852a71e6d60c09d0357208 |  |
-| V3-006 | P0 | 1 | release | DISCOVERED | Full branch regression before release | docs/engineering/RELEASE_VERIFICATION.md | - |  |
-| V3-007 | P0 | 1 | release | DISCOVERED | Merge recovery/r2-v2.1 into main --no-ff and re-run full suite on main | main | - |  |
+| V3-006 | P0 | 1 | release | CLOSED | Full branch regression before release | docs/engineering/RELEASE_VERIFICATION.md | 7b5c1e071fb1c4485273e3dd0337fcacf9321476 |  |
+| V3-007 | P0 | 1 | release | CLOSED | Merge recovery/r2-v2.1 into main --no-ff and re-run full suite on main | main | 47c503dce40792b1a95b6a6dcd160132d4024673 |  |
 | V3-008 | P0 | 1 | release | DISCOVERED | Push main to origin and watch GitHub Actions python-regression to completion | .github/workflows/python-regression.yml | - |  |
 | V3-009 | P2 | 2 | performance | CLOSED | Optimize trajectory_v3.compute_gae loop (3.06x) | rl_server/core/trajectory_v3.py,tests/v3/test_v3b_trajectory.py | bfa0aa914ddcf0d45f15eaba31a2540ce8bdbc4c | .state/evidence/v3/bench_opt1_gae_v3.json |
 | V3-010 | P2 | 2 | performance | CLOSED | Optimize ppo_utils.compute_gae_tensors loop (2.70x) | rl_server/core/ppo_utils.py,tests/unit/test_golden_ppo.py | 8254b8eebf0e2b5c1a8aee215fca4280b81e87bd | .state/evidence/v3/bench_opt2_ppo_gae.json |
@@ -102,5 +102,5 @@ Open P0: `['V3-006', 'V3-007', 'V3-008']`
 | V2 | PASS | .state/evidence/v3/mypy_baseline_raw.log,.state/evidence/v3/mypy_baseline_full.log,.state/evidence/v3/mypy_after_fix.log | mypy==2.4.1 baseline recorded (raw config 1 blocking duplicate-module error; with explicit_package_bases 15 real errors in 6 files); all 15 fixed with real annotations, zero type: ignore; final mypy Success: no issues found in 30 source files |
 | V3 | PASS | docs/engineering/OPTIMIZATION_LOG.md,.state/evidence/v3/bench_baseline.json,.state/evidence/v3/bench_final.json,.state/evidence/v3/e2e_after4/summary.json | Bench harness scripts/bench_core.py (9 hot paths, CPU/1 thread, 5 repeats): kept 4 measured wins (trajectory GAE 3.08x, PPO GAE 2.66x, replay sampling 2.14x, atomic update 1.81x); e2e DQNGymClassic 54->64 versions, 5.78->6.75 ver/s (+16.8%), no quality regression vs eval/baseline.json; every change logged |
 | V4 | PASS | .state/evidence/v3/branch_run1/pytest.log,.state/evidence/v3/branch_run1/ruff.log,.state/evidence/v3/branch_run1/mypy.log,.state/evidence/v3/branch_run1/rc.txt | Full branch regression: pytest 382 passed/0 failed/0 skipped, compileall rc0, ruff 0 findings, mypy 0 errors, run_checks unit/lint/typecheck/e2e all pass, evaluate.py overall pass 29/29 checks 0 warn (e2e DQNGymClassic 67 versions, 7.09 ver/s) |
-| V5 | NOT_RUN | - | V3.0 release gate; not yet executed |
+| V5 | PASS | .state/evidence/v3/main_run1/pytest.log,.state/evidence/v3/main_run1/rc.txt,.state/evidence/v3/main_run1/summary.json,.state/evidence/v3/main_run1/report.md | Merged recovery/r2-v2.1 into main with --no-ff (merge commit 47c503dce40792b1a95b6a6dcd160132d4024673, first parent b444a7c); post-merge full regression: pytest 382 passed, compileall rc0, ruff 0, mypy 0, run_checks all pass, evaluate.py 29/29 pass 0 warn |
 | V6 | NOT_RUN | - | V3.0 release gate; not yet executed |

@@ -195,5 +195,25 @@ Evidence logs: `.state/evidence/v3/branch_run1/` (`pytest.log`,
 | V2 Types | PASS | `.state/evidence/v3/mypy_baseline_full.log`, `mypy_after_fix.log` |
 | V3 Optimization | PASS | `docs/engineering/OPTIMIZATION_LOG.md`, `.state/evidence/v3/bench_baseline.json`, `bench_final.json`, `e2e_after4/` |
 | V4 Branch regression | PASS | `.state/evidence/v3/branch_run1/` |
-| V5 Merge to main | NOT_RUN | pending merge + post-merge regression |
+| V5 Merge to main | PASS | merge commit `47c503d`, `.state/evidence/v3/main_run1/` |
 | V6 Push + CI | NOT_RUN | pending push + GitHub Actions watch |
+
+
+## Phase E — merge to `main` and post-merge verification (V5)
+
+- Recorded merge intent in ledger; merged `recovery/r2-v2.1` into `main` with
+  `git merge --no-ff recovery/r2-v2.1` -> merge commit
+  `47c503dce40792b1a95b6a6dcd160132d4024673`, first parent
+  `b444a7c19291bbe2bbe4fa5ab37a585b87f50860`, second parent
+  `7b5c1e071fb1c4485273e3dd0337fcacf9321476`.
+- Post-merge full suite on `main` (worktree `/workspace/data/xieming/codes/rl_server`):
+  `pytest tests -q` -> **382 passed in 37.23s** (rc0); compileall rc0;
+  ruff 0 (0.17.3); mypy 0 (2.4.1, 31 source files);
+  `run_checks.py unit lint typecheck e2e --envs DQNGymClassic --seconds 10`
+  -> all suites passed; `evaluate.py --judge off` -> overall **pass**,
+  29/29 checks, 0 warn.
+- Evidence: `.state/evidence/v3/main_run1/` (`pytest.log`, `compileall.log`,
+  `ruff.log`, `mypy.log`, `run_checks.log`, `evaluate.log`, `rc.txt`,
+  `summary.json`, `report.md`).
+- V6 (push + GitHub Actions watch) is executed next; see final gate report /
+  ledger.

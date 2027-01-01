@@ -18,14 +18,18 @@
   `evaluate.py` overall pass 29/29 checks 0 warn — V4 PASS
   (evidence `.state/evidence/v3/branch_run1/`)
 - Ledger: `.state/recovery.sqlite3` includes 12 V3-* issues and gates V0–V6
-- V5 merge to `main` and V6 push/CI: pending at this branch checkpoint (explicitly authorized
-  for `main` on origin only; never force-push, never rewrite history; no tags/branch deletion)
+- V5 merge to `main`: PASS — merged `--no-ff` at merge commit `47c503d`
+  (first parent `b444a7c`); post-merge full suite on `main` passed
+  (pytest 382, compileall/ruff/mypy 0, run_checks pass, evaluate 29/29)
+- V6 push/CI: pending push of `main` to `origin` and watch of GitHub Actions
+  `python-regression` (explicitly authorized for `main` only; never force-push,
+  never rewrite history; no tags/branch deletion)
 
 ### Next actions (V3.0)
 
-1. Run final full regression on the committed branch tip.
-2. Merge `recovery/r2-v2.1` into `main` with `--no-ff`.
-3. Re-run full suite on `main`, push `main`, watch GitHub Actions `python-regression` to completion.
+1. Push `main` to `origin` and watch the `python-regression` run to completion.
+2. If CI fails, fix on a new commit, re-run tests, push again, and re-watch.
+3. Record V6 evidence/run URL in ledger and final report.
 
 ## V2.1 historical handoff
 
