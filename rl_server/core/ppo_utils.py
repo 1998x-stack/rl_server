@@ -58,6 +58,7 @@ def parse_transition_samples(samples: Any) -> dict:
         "states": states,
         "actions": actions,
         "rewards": rewards,
+        "done": legacy_done,
         "log_probs": log_probs,
         "versions": versions,
         "terminated": terminated,

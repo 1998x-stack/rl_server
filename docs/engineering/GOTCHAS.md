@@ -144,3 +144,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_redis_reliability.py`, `tests/unit/test_golden_aggregator.py::test_aggregator_acks_after_publish_and_drops_duplicate_delivery`, existing Redis/transport/trainer tests.
 - Applicability: all Redis queue producers/consumers and future durable transport.
 - Reusable principle: put `except Exception` outside retryable exception boundaries; a queue pop without ACK is data loss, not delivery. Decode untrusted bytes only through a strict parser—and quarantine rather than silently returning empty.
+
+### GOTCHA-012 — TD3 must be TD3: paired targets, clipped min-Q, smoothing, delayed actor
+- ID / SHA / Issues: GOTCHA-012 / baseline `97605a4` / R2-019
+- Invariant: TD3 has deterministic actor `mu` + `mu_target`, twin critics `q1/q2` + target critics; target `y=r+gamma*(1-terminated)*min(Q1',Q2')` with smoothed clipped target action; actor updates every `POLICY_DELAY`; targets Polyak `tau`; target params excluded from gradient aggregation.
+- Reproduction: `tests/unit/test_golden_td3.py` failed 4/4 on baseline: network lacked `q1_value/q2_value/target_* /mu_target`, had stochastic `log_std`; no `sync_targets`/`target_policy_action`; calculator used PPO GAE + single Q + value head and stepped a single optimizer every version.
+- Root cause: historical module reused PPO Normal math and a single critic; names/docstrings promised TD3 behavior not implemented.
+- Rejected hypotheses: just renaming modules would suffice (hidden smoke checks only shapes, but golden target/delayed checks verify actual semantics); adding a second critic without target separation (target net absent).
+- Fix: rewrote `td3/mujoco_normal.py` as revision `td3-v2`: deterministic actor/targets, twin critics/targets (requires_grad False), clipped smoothed target action, exact clipped min-Q target, MSE critic loss, frozen-critic `-Q1(s,mu(s))` actor loss, separate cached critic/actor Adam optimizers, version-delayed actor step (`version % POLICY_DELAY == 0`), Polyak updates, strict boundary parsing, all-transition replay; updated TD3 smoke test to use `trainable_parameters` (targets excluded like SAC).
+- Regression test: `tests/unit/test_golden_td3.py`, TD3 smoke tests, trajectory contract tests.
+- Applicability: TD3 algorithm and any future TD3-like off-policy variant; checkpoints from the old hybrid revision are structurally incompatible and must not be silently treated as TD3-v2.
+- Reusable principle: structure tests that only check shapes can pass a completely wrong algorithm; assert target equations and update scheduling with hand-computed goldens. Pair every algorithm module with an explicit revision identifier.

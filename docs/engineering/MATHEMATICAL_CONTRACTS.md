@@ -108,8 +108,10 @@ float32 absolute tolerance `1e-5` unless a tighter analytic bound is stated.
 - Clipped double-Q target: `y = r + gamma*(1-terminated)*min(Q1'(s',a'), Q2'(s',a'))`.
 - Delayed actor updates (`policy_delay`), Polyak sync of targets, replay
   semantics with explicit next observation and boundary flags.
-- Status: R2-019 open (baseline implementation is a PPO/Q hybrid without twin
-  critics/targets/delayed updates/Polyak).
+- Revision: `td3-v2` (rewritten from the historical PPO/Q hybrid; old
+  TD3 checkpoints are structurally incompatible and require explicit migration).
+- Status: R2-019 fixed and golden-tested (structure, smoothing clip, clipped
+  min-Q target, delayed actor, exact Polyak blend).
 
 ## Golden-test requirements
 

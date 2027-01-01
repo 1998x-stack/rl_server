@@ -243,9 +243,11 @@ class TestTD3Smoke:
         assert mu_q.shape == (3, 1)
 
     def test_update_state(self):
+        from rl_server.core.optim import trainable_parameters
         net = self._make_net()
-        params_before = [p.data.clone() for p in net.parameters()]
-        grads = [np.asarray(np.random.randn(*p.shape), dtype=np.float32) for p in net.parameters()]
+        params = trainable_parameters(net)
+        params_before = [p.data.clone() for p in params]
+        grads = [np.asarray(np.random.randn(*p.shape), dtype=np.float32) for p in params]
         net.update_state(1, grads)
-        changed = any(not torch.allclose(b, a) for b, a in zip(params_before, list(p.data for p in net.parameters())))
+        changed = any(not torch.allclose(b, a) for b, a in zip(params_before, params))
         assert changed
