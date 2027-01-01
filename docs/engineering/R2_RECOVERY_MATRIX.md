@@ -1,6 +1,6 @@
 # R2 Recovery Matrix
 
-Derived from authoritative ledger `.state/recovery.sqlite3` at 2027-01-01T16:43:41Z.
+Derived from authoritative ledger `.state/recovery.sqlite3` at 2027-01-01T16:46:10Z.
 
 ## Provenance note
 
@@ -11,7 +11,7 @@ archive findings against current code and adds 30 independently discovered sourc
 defects plus 1 validation-discovered defect (R2-050). Every row carries provenance
 in `description`; archive-derived IDs are not silently mixed with new findings.
 
-Current status counts: `{'CLOSED': 49, 'TERMINAL': 1}`
+Current status counts: `{'CLOSED': 52, 'TERMINAL': 1}`
 
 Open P0: `[]`
 
@@ -69,14 +69,17 @@ Open P0: `[]`
 | R2-048 | P1 | 2 | distributed | CLOSED | GradsAggregator broad except loop hides repeated failures with no escalation/watchdog | rl_server/workers/grads_aggregator.py | c5db038a38a553d9b1ced5d7ad38f15c62907a8a | provenance=independent-audit |
 | R2-049 | P1 | 2 | distributed | CLOSED | GradsAggregator has no committed-progress watchdog/heartbeat | rl_server/workers/grads_aggregator.py | 4b8144fe1d346ec5d647cc4a38bb713fd57f4178 | provenance=independent-audit |
 | R2-050 | P1 | 6 | scientific-validation | CLOSED | MuJoCo environment selection hard-coded; InvertedPendulum unsupported | rl_server/algorithms/ppo/mujoco_normal.py,rl_server/algorithms/ppo/mujoco_beta.py,rl_server/algorithms/sac/mujoco_normal.py,rl_server/algorithms/td3/mujoco_normal.py | fecd098325ec9fa0d1ca9ee6c629c9dd8d87f123 | runs/mujoco_e0_probe.json |
+| R2-051 | P1 | 4 | distributed | CLOSED | RedisTrainer nacks/recovers experiences and bounds grads queue | rl_server/entrypoints/trainer.py,rl_server/workers/grads_aggregator.py | fb0324d8898a0cbb66b769e5ce6b0d21d2be93b5 | tests/unit/test_golden_review_fixes.py |
+| R2-052 | P2 | 5 | mathematics | CLOSED | SAC/TD3 critic requires_grad leak and implicit algorithm revisions | rl_server/algorithms/td3/mujoco_normal.py,rl_server/algorithms/sac/mujoco_normal.py,rl_server/algorithms/__init__.py | fb0324d8898a0cbb66b769e5ce6b0d21d2be93b5 | tests/unit/test_golden_review_fixes.py |
+| R2-053 | P2 | 6 | distributed | CLOSED | Redis retry logging loses exception and optional transport knobs are not plumbed | rl_server/transport/redis_cache.py,rl_server/entrypoints/trainer.py,rl_server/entrypoints/grads.py,rl_server/entrypoints/sample.py | fb0324d8898a0cbb66b769e5ce6b0d21d2be93b5 | tests/unit/test_golden_review_fixes.py |
 
 ## Gates
 
 | Gate | Status | Evidence | Notes |
 | --- | --- | --- | --- |
 | A0 | PASS | .state/evidence/baseline/environment.json, .state/evidence/r2_archive/README.txt, .state/evidence/gpu/nvidia_smi_20270101.txt | archive blob SHA verified; fresh host baseline and GPU occupancy snapshot recorded |
-| A1 | PASS | .state/evidence/a1_math_golden.log, .state/evidence/pytest_final.log | full suite 369 passed (final log) |
-| A2 | PASS | .state/evidence/a2_reliability.log, .state/evidence/pytest_final.log | full suite 369 passed (final log) |
+| A1 | PASS | .state/evidence/a1_math_golden.log, .state/evidence/pytest_final.log | 147 golden/math tests passed; full suite 377 passed; all R2 math P0/P1 closed |
+| A2 | PASS | .state/evidence/a2_reliability.log, .state/evidence/pytest_final.log | 83 reliability/fault tests passed; full suite 377 passed; atomic/Redis/checkpoint/fencing/watchdog/review fixes verified |
 | A3 | PASS | .state/evidence/a3_e2e/manifest.json, .state/evidence/a3_e2e/train.out, .state/evidence/a3_e2e/check.out | local CPU DQNGymClassic 259 versions, clean shutdown exit 0, independent check version 259 episodes=2 rc0 |
 | A4 | PASS | .state/evidence/mujoco/summary.json, .state/evidence/mujoco/mujoco_E0_*, .state/evidence/mujoco/mujoco_E4_* | preregistered CPU MuJoCo E0-E4 executed; E3b/E4 InvertedPendulum promotion criteria PASS; Swimmer E3 negative/INCONCLUSIVE; historical comparison NOT_RUN; E5 not run |
 | A5 | BLOCKED | .state/evidence/gpu/nvidia_smi_20270101.txt, .state/evidence/pytest_final.log | device/dtype propagation fixed and validated on CPU/meta (R2-018/046); actual CUDA checks not admitted because all 8 shared GPUs occupied by other users, no owned/free device |
