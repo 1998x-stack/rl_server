@@ -73,19 +73,19 @@ class MaskedCategorical(Categorical):
             for t in tensors:
                 if isinstance(t, torch.Tensor):
                     return t.device
-            return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            return torch.device('cpu')
         return torch.device(device)
 
     def _process_masks(self, masks):
         if masks is None:
-            return torch.tensor([], device=self.device)
+            return None
         return masks.to(self.device).bool()
 
     def _validate_input_shapes(self, logits, probs, masks):
         base_tensor = logits if logits is not None else probs
         if base_tensor is None:
             raise ValueError("Must provide logits or probs")
-        if masks.ndim != base_tensor.ndim:
+        if masks is not None and masks.ndim != base_tensor.ndim:
             raise ValueError(
                 f"Mask dimension mismatch: input shape {base_tensor.shape} vs mask shape {masks.shape}"
             )
@@ -95,6 +95,8 @@ class MaskedCategorical(Categorical):
             clamped_logits = logits.to(self.device)
             # Replace NaN with a large negative value so masked softmax doesn't error
             clamped_logits = torch.nan_to_num(clamped_logits, nan=-1e9)
+            if self.action_masks is None:
+                return clamped_logits
             masked = torch.where(
                 self.action_masks,
                 clamped_logits,
@@ -106,11 +108,17 @@ class MaskedCategorical(Categorical):
             return masked
         elif probs is not None:
             clamped_probs = probs.to(self.device)
-            return torch.where(
+            if self.action_masks is None:
+                return torch.log(clamped_probs + 1e-8)
+            masked = torch.where(
                 self.action_masks,
                 torch.log(clamped_probs + 1e-8),
                 torch.tensor(-torch.inf, device=self.device)
             )
+            all_masked = ~self.action_masks.any(dim=-1)
+            if all_masked.any():
+                masked[all_masked] = torch.log(clamped_probs[all_masked] + 1e-8)
+            return masked
         else:
             raise RuntimeError("Logic error, check initialization parameters")
 
@@ -125,21 +133,22 @@ class MaskedCategorical(Categorical):
         if self.action_masks is None or self.action_masks.numel() == 0:
             return super().entropy()
 
-        masks = self.action_masks
+        # `self.logits` is the exact distribution used for sampling: all-masked
+        # rows already fell back to the original finite logits in __init__.
         logits = self.logits
-        all_masked = ~masks.any(dim=-1, keepdim=True)
-        if bool(all_masked.any()):
-            # 与 _apply_action_masks 一致：整行全掩时退回原始 logits，保持梯度有限。
-            logits = torch.where(all_masked.expand_as(logits),
-                                 torch.zeros_like(logits), logits)
         log_probs = torch.log_softmax(logits, dim=-1)
-        # -inf 只可能来自被掩掉的动作；它们对熵没有贡献，但会让反向传播产生 NaN。
+        # -inf only marks masked-out actions; contribute zero and keep gradients finite.
         log_probs = torch.where(torch.isfinite(log_probs), log_probs,
                                 torch.zeros_like(log_probs))
         return -(log_probs.exp() * log_probs).sum(dim=-1)
 
     def argmax(self):
-        return (self.probs * self.action_masks).argmax(dim=-1)
+        if self.action_masks is None or self.action_masks.numel() == 0:
+            return super().argmax()
+        has_any_mask = self.action_masks.any(dim=-1, keepdim=True)
+        masked_probs = self.probs.masked_fill(~self.action_masks, -1.0)
+        probs = torch.where(has_any_mask, masked_probs, self.probs)
+        return probs.argmax(dim=-1)
 
 
 class MicroRTSNet(AlgoBaseNet):
@@ -196,6 +205,7 @@ class MicroRTSAgent(AlgoBaseAgent):
     """``MicroRTSVecEnv`` 上并行 rollout，支持 checker 统计与 TB 风格日志。"""
 
     def __init__(self, sample_net, is_checker=False):
+        super(MicroRTSAgent, self).__init__()
         self.model_config = MODEL_CONFIG
         self.sample_net = sample_net
         self.num_check_single_envs = 16

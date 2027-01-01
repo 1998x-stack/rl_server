@@ -56,3 +56,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_sac.py` (soft target, terminal no-bootstrap, Jacobian golden) plus existing `tests/unit/test_sac_calculator.py`.
 - Applicability: any squashed-Gaussian policy (SAC and future variants); target and actor log-prob must use one helper to avoid drift.
 - Reusable principle: when a transform maps actions, every probability/likelihood consumer must apply the exact change-of-variables term; test hand-computed tensors, not shapes.
+
+### GOTCHA-004 — Masked distribution entropy/argmax must use the same fallback as sampling
+- ID / SHA / Issues: GOTCHA-004 / baseline `d640588` / R2-017, R2-027
+- Invariant: for every row, `entropy()` and `argmax()` describe the exact categorical distribution used by `sample()`/`log_prob()`, including all-masked fallback rows; gradients stay finite.
+- Reproduction: `tests/unit/test_golden_microrts.py` failed on baseline: all-masked entropy `0.693147` (uniform) vs distribution entropy `0.190865`; all-masked argmax returned `0` instead of `1`; no-mask constructor raised shape mismatch.
+- Root cause: `__init__` fell back to raw logits for all-masked rows, but `entropy()` replaced those rows with zeros and `argmax()` multiplied probabilities by all-false masks; `_process_masks(None)` produced an invalid empty tensor.
+- Rejected hypotheses: NaN gradient origin (old log-domain fix already removed NaN); mask dtype (converted bool correctly).
+- Fix: `entropy()` uses `self.logits` (post-fallback distribution) with finite-only contributions; `argmax()` falls back to unmasked probabilities for all-masked rows; `None` masks pass through; `MicroRTSAgent.__init__` calls `super().__init__()` so the checker stop hook contract exists.
+- Regression test: `tests/unit/test_golden_microrts.py` (all-masked/partial entropy, fallback argmax, no-mask, agent base init).
+- Applicability: every masked Categorical/multi-lane policy (MicroRTS and future action-mask envs).
+- Reusable principle: when a fallback transforms inputs, all queries on the distribution must observe the transformed   distribution; never recompute a different one in a secondary method.
