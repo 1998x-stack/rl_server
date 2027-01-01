@@ -111,6 +111,21 @@ def default_device(model: torch.nn.Module) -> torch.device:
     return torch.device('cpu')
 
 
+def _clone_state_value(value):
+    """Clone optimizer state dicts faster than copy.deepcopy on tensors."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    if isinstance(value, dict):
+        return {key: _clone_state_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_state_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_state_value(item) for item in value)
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return value
+    return copy.deepcopy(value)
+
+
 def snapshot_training_state(model: torch.nn.Module):
     """Snapshot model weights and cached optimizer state for rollback."""
     state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -120,7 +135,7 @@ def snapshot_training_state(model: torch.nn.Module):
         for name, entry in cache.items():
             try:
                 fingerprint, optimizer = entry
-                opt_states[name] = (fingerprint, copy.deepcopy(optimizer.state_dict()))
+                opt_states[name] = (fingerprint, _clone_state_value(optimizer.state_dict()))
             except Exception:
                 continue
     return state, opt_states

@@ -57,3 +57,35 @@ def test_load_model_valid_missing_key_fallback_still_loads(tmp_path):
     torch.save({"state_dict": state, "version": 3}, save_dir / "compat_3_1.td")
     loaded = load_model(model, "compat", base_dir=str(tmp_path))
     assert loaded == 3
+
+
+def test_snapshot_training_state_fast_clone_is_isolated_and_restorable():
+    from rl_server.core.optim import (
+        get_cached_adam, restore_training_state, snapshot_training_state,
+        trainable_parameters,
+    )
+    torch.manual_seed(0)
+    model = torch.nn.Linear(2, 1)
+    optimizer = get_cached_adam(model, "main", trainable_parameters(model), 1e-2)
+    loss = model(torch.ones(2, 2)).sum()
+    loss.backward()
+    optimizer.step()
+    optimizer.zero_grad()
+
+    state, opt_states = snapshot_training_state(model)
+    exp_avg_before = next(
+        entry["exp_avg"].clone() for entry in optimizer.state.values()
+        if "exp_avg" in entry
+    )
+    for entry in optimizer.state.values():
+        if "exp_avg" in entry:
+            entry["exp_avg"].fill_(99.0)
+    with torch.no_grad():
+        model.weight.fill_(7.0)
+    assert restore_training_state(model, (state, opt_states))
+    exp_avg_after = next(
+        entry["exp_avg"] for entry in optimizer.state.values()
+        if "exp_avg" in entry
+    )
+    assert torch.equal(exp_avg_after, exp_avg_before)
+    assert not torch.allclose(model.weight, torch.full_like(model.weight, 7.0))

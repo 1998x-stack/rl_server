@@ -91,3 +91,21 @@ unless an explicit justified decision is recorded below.
 - Before: 5.8617 +/- 0.0117 ms/call (spread 0.2%)
 - After: 2.1684 +/- 0.0070 ms/call (spread 0.3%)
 - Result: **KEEP** — 2.70x faster (63.0% latency reduction), numerics bitwise equal.
+
+## Optimization 3 — Fast isolated optimizer-state snapshot in `core/optim.py` (V3-011)
+
+- Hypothesis: `snapshot_training_state` spends most of `apply_update_atomic` in
+  `copy.deepcopy(optimizer.state_dict())`; recursive cloning of tensors and
+  plain containers produces an identical isolated snapshot much faster.
+- Patch: `rl_server/core/optim.py` — added `_clone_state_value` (tensors
+  detach+clone, dict/list/tuple recurse, immutable scalars pass through,
+  fallback keeps `copy.deepcopy`) and use it in `snapshot_training_state`.
+- Regression test: added
+  `tests/unit/test_golden_checkpoint_optim.py::test_snapshot_training_state_fast_clone_is_isolated_and_restorable`;
+  checkpoint/optimizer/train-atomicity/aggregator subset 25 -> 26 passed.
+- Benchmark command:
+  `CUDA_VISIBLE_DEVICES="" python3 scripts/bench_core.py --repeats 5 --cases optimizer_atomic_update --json-out .state/evidence/v3/bench_opt3_atomic_update.json`
+- Before: 1.2760 +/- 0.0061 ms/call (spread 0.5%)
+- After: 0.7073 +/- 0.0087 ms/call (spread 1.2%)
+- Result: **KEEP** — 1.80x faster (44.6% latency reduction), rollback
+  isolation/restore semantics preserved.
