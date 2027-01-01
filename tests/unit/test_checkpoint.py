@@ -28,7 +28,7 @@ class TestCheckpoint:
 
         net2 = SimpleNet()
         version = load_model(net2, 'test', '1', base_dir=str(tmp_path))
-        assert version == '1'
+        assert version == 1 and isinstance(version, int)
         for key in orig_state:
             assert torch.allclose(net2.state_dict()[key], orig_state[key])
 
@@ -67,7 +67,7 @@ class TestCheckpoint:
 
         net_loaded = SimpleNet()
         version = load_model(net_loaded, 'test', '1', base_dir=str(tmp_path))
-        assert version == '1'
+        assert version == 1 and isinstance(version, int)
 
     def test_get_model_state_path_returns_latest(self, tmp_path):
         net = SimpleNet()

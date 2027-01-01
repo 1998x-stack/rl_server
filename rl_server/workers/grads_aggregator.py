@@ -18,7 +18,8 @@ from rl_server.utils.logging import Log
 from rl_server.utils.process import should_exit
 from rl_server.utils.checkpoint import save_model, load_model
 from rl_server.transport.redis_cache import RedisCache
-from rl_server.algorithms import create_net
+from rl_server.algorithms import create_net, get_algorithm_revision
+from rl_server.utils.resume_state import collect_resume_state
 
 
 class GradsAggregator:
@@ -139,8 +140,17 @@ class GradsAggregator:
     def _shutdown(self, saved_version, stats):
         """一次性关闭：每一步单独兜底，任何失败都不再重入关闭流程。"""
         def _save():
+            resume = collect_resume_state(
+                self.grads_net, counters=dict(stats),
+                replay_policy={
+                    'max_gradient_lag': getattr(self, 'max_gradient_lag', 0),
+                    'batch_update_count': getattr(self, 'batch_update_count', 1),
+                },
+            )
+            metadata = {'algorithm_revision': get_algorithm_revision(self.env_name)}
             path = save_model(
-                self.grads_net, f"{self.model_prefix}_{self.env_name}", str(saved_version))
+                self.grads_net, f"{self.model_prefix}_{self.env_name}",
+                str(saved_version), metadata=metadata, resume_state=resume)
             if not path:
                 raise RuntimeError(
                     f"checkpoint save failed prefix={self.model_prefix}_{self.env_name} "

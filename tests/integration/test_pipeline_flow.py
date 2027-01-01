@@ -97,7 +97,7 @@ class TestCheckpointRoundTripWithRealNet:
 
         net2 = DQNGymClassicNet()
         version = load_model(net2, 'dqn_test', '1', base_dir=str(tmp_path))
-        assert version == '1'
+        assert version == 1 and isinstance(version, int)
 
         actual_output = net2(test_input).detach()
         assert torch.allclose(expected_output, actual_output)

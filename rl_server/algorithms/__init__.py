@@ -132,3 +132,12 @@ def _lazy_load(env_name: str):
             raise ValueError(f"Unknown algorithm: {env_name}")
     except ImportError as e:
         raise ValueError(f"Failed to load algorithm {env_name}: {e}")
+
+
+def get_algorithm_revision(env_name: str) -> str:
+    """Return explicit algorithm revision identifier for checkpoint compatibility."""
+    if env_name not in _REGISTRY:
+        _lazy_load(env_name)
+    net_cls, _, _ = _REGISTRY[env_name]
+    mod = __import__(net_cls.__module__, fromlist=['ALGORITHM_REVISION'])
+    return str(getattr(mod, 'ALGORITHM_REVISION', 'r1'))
