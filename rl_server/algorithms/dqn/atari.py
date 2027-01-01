@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
 from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
 from rl_server.core.buffers import Experience, ExperienceBuffer
+from rl_server.core.ppo_utils import parse_dqn_samples
 
 TRAIN_ENVS = {
     'Pong': SimpleNamespace(**{
@@ -147,6 +148,7 @@ class AtariDQNAgent(AlgoBaseAgent):
 
     def sample_multi_envs(self, model_dict):
         exps = [[] for _ in range(self.num_envs)]
+        version = int(model_dict['TRAIN_VERSION'])
         for _ in range(self.num_steps):
             # 采样中途响应退出请求：否则一次 rollout（MuJoCo 数秒、MicroRTS 更久）
             # 期间 worker 无法退出，只能等满 grace 后被 terminate（env/JVM 清理全丢）。
@@ -154,12 +156,20 @@ class AtariDQNAgent(AlgoBaseAgent):
                 return None
             actions = self._get_sample_actions(self.states)
             for i in range(self.num_envs):
-                next_state_n, reward_n, done_n, truncated, _ = self.envs[i].step(actions[i])
-                if done_n or truncated:
-                    next_state_n = self.envs[i].reset()[0]
+                current_obs = self.states[i]
+                next_obs, reward_n, terminated_n, truncated_n, _ = self.envs[i].step(actions[i])
+                final_obs = np.asarray(next_obs).copy()
+                if terminated_n or truncated_n:
+                    reset_obs = self.envs[i].reset()[0]
+                    self.states[i] = np.asarray(reset_obs).copy()
+                else:
+                    self.states[i] = final_obs.copy()
                 reward_n = np.clip(reward_n, -1.0, 1.0)
-                exps[i].append([self.states[i], actions[i], reward_n, done_n or truncated, model_dict['TRAIN_VERSION']])
-                self.states[i] = next_state_n
+                exps[i].append([
+                    current_obs, actions[i], reward_n,
+                    bool(terminated_n or truncated_n), version,
+                    bool(terminated_n), bool(truncated_n), final_obs, version,
+                ])
             self._decay_epsilon()
         return exps
 
@@ -173,11 +183,12 @@ class AtariDQNAgent(AlgoBaseAgent):
                 return None
             action = self._get_single_action(self.states)
             next_state_n, reward_n, is_done, truncated, _ = self.envs.step(action)
-            self.states = next_state_n
             rewards.append(reward_n)
             actions.append(action)
             if is_done or truncated:
+                self.states = self.envs.reset()[0]
                 break
+            self.states = next_state_n
         return {'sum_rewards': np.sum(rewards), 'average_mus': np.mean(actions)}
 
     @torch.no_grad()
@@ -210,15 +221,15 @@ class AtariDQNCalculate(AlgoBaseCalculate):
         self.update_version = 0
 
     def generate_grads(self, samples, model_dict):
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples], dtype=np.bool_)
-
-        for state, action, reward, done, next_state in zip(
-            s_states[:-1], s_actions[:-1], s_rewards[:-1], s_dones[:-1], s_states[1:]
-        ):
-            self.exps_buffer.append(Experience(state, action, reward, done, next_state))
+        parsed = parse_dqn_samples(samples)
+        for i in range(len(parsed["states"])):
+            if not parsed["has_next"][i]:
+                continue
+            self.exps_buffer.append(Experience(
+                parsed["states"][i], parsed["actions"][i], parsed["rewards"][i],
+                bool(parsed["done"][i]), parsed["next_states"][i],
+                bool(parsed["terminated"][i]), bool(parsed["truncated"][i]),
+            ))
 
         if len(self.exps_buffer) < self.batch_size:
             raise ValueError("exps is not Enough")
@@ -230,7 +241,8 @@ class AtariDQNCalculate(AlgoBaseCalculate):
         self.calculate_net.zero_grad()
 
         for _ in range(self.num_repeat):
-            b_states, b_actions, b_rewards, b_dones, b_next_states = self.exps_buffer.sample(self.batch_size)
+            (b_states, b_actions, b_rewards, b_dones, b_next_states,
+             b_terminated, b_truncated) = self.exps_buffer.sample_transitions(self.batch_size)
 
             states_v = torch.FloatTensor(b_states)
             actions_v = torch.tensor(b_actions)
@@ -238,7 +250,7 @@ class AtariDQNCalculate(AlgoBaseCalculate):
             # 标准做法：奖励截断到 [-1, 1]。
             rewards_v = torch.FloatTensor(b_rewards).clamp(-1.0, 1.0)
             next_states_v = torch.FloatTensor(b_next_states)
-            dones_v = torch.tensor(b_dones)
+            terminated_v = torch.from_numpy(b_terminated).bool()
 
             q_values = self.calculate_net.get_q_values(states_v)
             q_values = q_values.gather(1, actions_v.unsqueeze(-1)).squeeze(-1)
@@ -248,7 +260,7 @@ class AtariDQNCalculate(AlgoBaseCalculate):
                 expected_actions = torch.max(next_q_values, 1)[1]
                 target_next_q_values = self.target_net.get_q_values(next_states_v)
                 target_next_q_values = target_next_q_values.gather(1, expected_actions.unsqueeze(1)).squeeze(1)
-                target_next_q_values[dones_v] = 0.0
+                target_next_q_values[terminated_v] = 0.0
                 expected_q_values = rewards_v + self.gamma * target_next_q_values
 
             # Huber（smooth L1）比 MSE 对离群 TD 误差更稳，也是 Atari DQN 的常规选择。

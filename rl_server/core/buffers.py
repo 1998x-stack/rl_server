@@ -7,7 +7,8 @@ from typing import List
 
 Experience = collections.namedtuple(
     'Experience',
-    ('state', 'action', 'reward', 'done', 'next_state'),
+    ('state', 'action', 'reward', 'done', 'next_state', 'terminated', 'truncated'),
+    defaults=(None, False, False),
 )
 
 
@@ -49,8 +50,30 @@ class ExperienceBuffer:
             replace=False
         )
 
-        states, actions, rewards, dones, next_states = zip(*[self.buffer[idx] for idx in indices])
+        rows = [self.buffer[idx] for idx in indices]
+        states = [row.state for row in rows]
+        actions = [row.action for row in rows]
+        rewards = [row.reward for row in rows]
+        dones = [row.done for row in rows]
+        next_states = [row.next_state for row in rows]
         return np.array(states), np.array(actions), np.array(rewards), np.array(dones), np.array(next_states)
+
+    def sample_transitions(self, batch_size: int):
+        """Sample transitions including explicit terminated/truncated flags."""
+        indices = np.random.choice(len(self.buffer), batch_size, replace=False)
+        rows = [self.buffer[idx] for idx in indices]
+        states = np.array([row.state for row in rows])
+        actions = np.array([row.action for row in rows])
+        rewards = np.array([row.reward for row in rows])
+        dones = np.array([row.done for row in rows])
+        next_states = np.array([row.next_state for row in rows])
+        terminated = np.array([
+            bool(row.done) if getattr(row, 'terminated', None) is None
+            else bool(row.terminated)
+            for row in rows
+        ])
+        truncated = np.array([bool(getattr(row, 'truncated', False)) for row in rows])
+        return states, actions, rewards, dones, next_states, terminated, truncated
 
 
 class TrajectoryBuffer:

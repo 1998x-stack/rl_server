@@ -16,6 +16,7 @@ from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, l
 from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
 from rl_server.core.noisy import NoisyLinear
 from rl_server.core.buffers import Experience, ExperienceBuffer
+from rl_server.core.ppo_utils import parse_sac_transition_samples
 
 TRAIN_ENVS = {
     'Swimmer': SimpleNamespace(**{
@@ -350,7 +351,7 @@ class MujocoNormalQAgent(AlgoBaseAgent):
 
     def sample_multi_envs(self, model_dict):
         exps = [[] for _ in range(self.num_envs)]
-
+        version = int(model_dict['TRAIN_VERSION'])
         for _ in range(self.num_steps):
             # 采样中途响应退出请求：否则一次 rollout（MuJoCo 数秒、MicroRTS 更久）
             # 期间 worker 无法退出，只能等满 grace 后被 terminate（env/JVM 清理全丢）。
@@ -358,12 +359,19 @@ class MujocoNormalQAgent(AlgoBaseAgent):
                 return None
             actions = self._get_sample_actions(self.states)
             for i in range(self.num_envs):
-                next_state_n, reward_n, done_n, truncated, _ = self.envs[i].step(actions[i])
-                if done_n:
-                    next_state_n = self.envs[i].reset()[0]
-
-                exps[i].append([self.states[i], actions[i], reward_n, done_n, model_dict['TRAIN_VERSION']])
-                self.states[i] = next_state_n
+                current_obs = self.states[i]
+                next_obs, reward_n, terminated_n, truncated_n, _ = self.envs[i].step(actions[i])
+                final_obs = np.asarray(next_obs).copy()
+                if terminated_n or truncated_n:
+                    reset_obs = self.envs[i].reset()[0]
+                    self.states[i] = np.asarray(reset_obs).copy()
+                else:
+                    self.states[i] = final_obs.copy()
+                exps[i].append([
+                    current_obs, actions[i], reward_n,
+                    bool(terminated_n or truncated_n), 0.0, version,
+                    bool(terminated_n), bool(truncated_n), final_obs, version,
+                ])
 
         return exps
 
@@ -383,7 +391,7 @@ class MujocoNormalQAgent(AlgoBaseAgent):
                 return None
             mu, entropy = self._get_single_action(self.states)
             next_state_n, reward_n, is_done, truncated, _ = self.envs.step(mu)
-            if is_done:
+            if is_done or truncated:
                 next_state_n = self.envs.reset()[0]
             self.states = next_state_n
             rewards.append(reward_n)
@@ -391,7 +399,7 @@ class MujocoNormalQAgent(AlgoBaseAgent):
             entropys.append(entropy)
 
             steps += 1
-            if is_done:
+            if is_done or truncated:
                 break
 
         step_record_dict['sum_rewards'] = np.sum(rewards)
@@ -441,13 +449,15 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
 
         gamma = self.train_config['GAMMA']
 
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples])
-
-        for state, action, reward, done, next_state in zip(s_states[:-1], s_actions[:-1], s_rewards[:-1], s_dones[:-1], s_states[1:]):
-            exp = Experience(state, action, reward, done, next_state)
+        parsed = parse_sac_transition_samples(samples)
+        for i in range(len(parsed["states"])):
+            if not parsed["has_next"][i]:
+                continue
+            exp = Experience(
+                parsed["states"][i], parsed["actions"][i], parsed["rewards"][i],
+                bool(parsed["done"][i]), parsed["next_states"][i],
+                bool(parsed["terminated"][i]), bool(parsed["truncated"][i]),
+            )
             self.exps_buffer.append(exp)
 
         if len(self.exps_buffer) < self.batch_size:
@@ -469,12 +479,13 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
         alpha_loss_value = 0.0
 
         for _ in range(REPEAT_TIME):
-            states, actions, rewards, dones, next_states = self.exps_buffer.sample(self.batch_size)
+            (states, actions, rewards, dones, next_states,
+             terminated, truncated) = self.exps_buffer.sample_transitions(self.batch_size)
 
             t_states = torch.Tensor(states).to(self.device)
             t_actions = torch.Tensor(actions).to(self.device)
             t_rewards = torch.Tensor(rewards).to(self.device)
-            t_dones = torch.Tensor(dones).to(self.device)
+            t_terminated = torch.from_numpy(terminated).bool().to(self.device)
             t_next_states = torch.Tensor(next_states).to(self.device)
 
             # ---- critic：软贝尔曼误差（终局转移必须把自举项置零）----
@@ -492,7 +503,7 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
                 # Soft Bellman target: entropy bonus uses alpha detached.
                 soft_value = next_q - alpha * next_log_prob
                 target_q = (t_rewards.unsqueeze(1)
-                            + gamma * (1.0 - t_dones.unsqueeze(1)) * soft_value)
+                            + gamma * (1.0 - t_terminated.unsqueeze(1).float()) * soft_value)
 
             q_loss = (F.mse_loss(q1_values, target_q) + F.mse_loss(q2_values, target_q)) / REPEAT_TIME
             q_loss.backward()

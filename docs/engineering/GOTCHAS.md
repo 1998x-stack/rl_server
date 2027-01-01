@@ -111,3 +111,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_checkpoint_optim.py`, existing checkpoint/checkpoint-compat tests.
 - Applicability: all model loads, legacy partial compatibility loads, gradient assignment across mixed precision/CPU-GPU.
 - Reusable principle: validate every field that can fail before mutating live state; snapshot when an external library's bulk load may not be atomic. Never hardcode a dtype when the target parameter carries its own contract.
+
+### GOTCHA-009 — Transitions carry explicit termination, truncation, final observation and behavior version
+- ID / SHA / Issues: GOTCHA-009 / baseline `d4378b7` / R2-013, R2-021, R2-022, R2-025, R2-040
+- Invariant: every transition stores observation, action, reward, legacy done, terminated, truncated, explicit next observation and behavior-policy version; truncation bootstraps from the final observation; sampler envelope `sample_version` equals embedded behavior version; checker terminates on terminated OR truncated and resets.
+- Reproduction: `tests/unit/test_golden_trajectory_contract.py` + new SAC golden failed 10 cases on baseline: sampler relabeled envelope 9 vs embedded 3; continuous agent samples had 6 fields (5 for SAC) and overwrote final observation with reset; truncated checker looped until external stop; DQN sample had 5 fields; DQN/SAC calculators dropped the final explicit transition and used `done` (term-or-trunc) to zero bootstrap.
+- Root cause: agents reset/mutated next_state before recording, emitted only legacy `done`; calculators reconstructed `next_state` by zipping consecutive states; `_put_with_exit` stamped current `TRAIN_VERSION`; continuous checker broke only on `is_done`.
+- Rejected hypotheses: env.step returning reset observation (single Gymnasium env returns final observation; vector env semantics differ and are handled separately); reward truncation (not involved).
+- Fix: extended sample layouts (DQN 9 fields; PPO/SAC/TD3 10 fields) with backwards-compatible parsers (`parse_dqn_samples`, `parse_sac_transition_samples`, shared `parse_transition_samples`); `Experience` carries terminated/truncated and `ExperienceBuffer.sample_transitions`; DQN/SAC targets mask only true termination; agents reset on terminated|truncated while preserving final obs; checker breaks and resets on either; sampler derives envelope version from embedded row.
+- Regression test: `tests/unit/test_golden_trajectory_contract.py`, `tests/unit/test_golden_sac.py`, updated integration sample-contract assertions.
+- Applicability: all algorithms/workers/off-policy replay and future V3 trajectory integration.
+- Reusable principle: keep the legacy field only as a compatibility view; make the authoritative boundary identity explicit, and never reconstruct next observations from adjacent batch rows when an explicit one exists.

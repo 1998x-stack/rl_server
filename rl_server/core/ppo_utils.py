@@ -97,3 +97,128 @@ def compute_gae_tensors(
         advantages[t] = running
     returns = advantages + values
     return advantages, returns
+
+
+def parse_dqn_samples(samples: Any) -> dict:
+    """Parse DQN experience rows with legacy (5-field) or extended (9-field) layout.
+
+    Extended layout:
+      [obs, action, reward, done_legacy, train_version,
+       terminated, truncated, next_observation, behavior_version]
+    """
+    rows = list(samples or [])
+    if not rows:
+        raise ValueError("samples must not be empty")
+    if any(len(row) < 5 for row in rows):
+        raise ValueError("DQN samples require at least 5 fields")
+    states = np.asarray([row[0] for row in rows])
+    actions = np.asarray([row[1] for row in rows])
+    rewards = np.asarray([row[2] for row in rows], dtype=np.float32)
+    done_legacy = np.asarray([bool(row[3]) for row in rows], dtype=bool)
+    versions = np.asarray([row[4] for row in rows])
+    n = len(rows)
+    extended = all(len(row) >= 9 for row in rows)
+    if extended:
+        terminated = np.asarray([bool(row[5]) for row in rows], dtype=bool)
+        truncated = np.asarray([bool(row[6]) for row in rows], dtype=bool)
+        next_states = np.asarray([row[7] for row in rows])
+        behavior_versions = np.asarray([row[8] for row in rows])
+        has_next = np.ones(n, dtype=bool)
+    else:
+        terminated = done_legacy.copy()
+        truncated = np.zeros(n, dtype=bool)
+        next_states = states.copy()
+        if n > 1:
+            next_states[:-1] = states[1:]
+        behavior_versions = versions
+        has_next = np.zeros(n, dtype=bool)
+        if n > 1:
+            has_next[:-1] = True
+    if not np.isfinite(rewards).all():
+        raise ValueError("non-finite rewards in DQN samples")
+    return {
+        "states": states,
+        "actions": actions,
+        "rewards": rewards,
+        "done": done_legacy,
+        "versions": versions,
+        "terminated": terminated,
+        "truncated": truncated,
+        "next_states": next_states,
+        "has_next": has_next,
+        "behavior_versions": behavior_versions,
+    }
+
+
+def parse_sac_transition_samples(samples: Any) -> dict:
+    """Parse SAC replay rows for legacy 5/6-field and extended 10-field layouts.
+
+    Extended layout shares PPO's positional layout (log_prob slot is unused):
+      [obs, action, reward, done_legacy, 0.0, version,
+       terminated, truncated, next_observation, behavior_version]
+    Legacy 6-field test rows may carry an explicit next_state at index 4 when
+    its shape matches observations; otherwise consecutive states are used.
+    """
+    rows = list(samples or [])
+    if not rows:
+        raise ValueError("samples must not be empty")
+    if any(len(row) < 5 for row in rows):
+        raise ValueError("SAC samples require at least 5 fields")
+    states = np.asarray([row[0] for row in rows])
+    actions = np.asarray([row[1] for row in rows])
+    rewards = np.asarray([row[2] for row in rows], dtype=np.float32)
+    done_legacy = np.asarray([bool(row[3]) for row in rows], dtype=bool)
+    n = len(rows)
+    extended = all(len(row) >= 10 for row in rows)
+    if extended:
+        versions = np.asarray([row[5] for row in rows])
+        terminated = np.asarray([bool(row[6]) for row in rows], dtype=bool)
+        truncated = np.asarray([bool(row[7]) for row in rows], dtype=bool)
+        next_states = np.asarray([row[8] for row in rows])
+        behavior_versions = np.asarray([row[9] for row in rows])
+        has_next = np.ones(n, dtype=bool)
+    elif all(len(row) >= 6 for row in rows):
+        versions = np.asarray([row[5] for row in rows])
+        behavior_versions = versions
+        candidate_next = np.asarray([row[4] for row in rows])
+        valid_next = (candidate_next.shape == states.shape
+                      and candidate_next.shape[1:] == states.shape[1:])
+        terminated = done_legacy.copy()
+        truncated = np.zeros(n, dtype=bool)
+        if valid_next:
+            next_states = candidate_next
+            has_next = np.ones(n, dtype=bool)
+        else:
+            next_states = states.copy()
+            if n > 1:
+                next_states[:-1] = states[1:]
+            has_next = np.zeros(n, dtype=bool)
+            if n > 1:
+                has_next[:-1] = True
+            terminated[-1] = True
+    else:
+        versions = np.asarray([row[4] for row in rows])
+        behavior_versions = versions
+        terminated = done_legacy.copy()
+        truncated = np.zeros(n, dtype=bool)
+        next_states = states.copy()
+        if n > 1:
+            next_states[:-1] = states[1:]
+        has_next = np.zeros(n, dtype=bool)
+        if n > 1:
+            has_next[:-1] = True
+        terminated[-1] = True
+    if not np.isfinite(rewards).all():
+        raise ValueError("non-finite rewards in SAC samples")
+    return {
+        "states": states,
+        "actions": actions,
+        "rewards": rewards,
+        "done": done_legacy,
+        "versions": versions,
+        "terminated": terminated,
+        "truncated": truncated,
+        "next_states": next_states,
+        "has_next": has_next,
+        "behavior_versions": behavior_versions,
+    }

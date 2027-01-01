@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from rl_server.core.optim import trainable_parameters
 from rl_server.core.base import AlgoBaseCalculate
 from rl_server.core.buffers import Experience, ExperienceBuffer
+from rl_server.core.ppo_utils import parse_dqn_samples
 from rl_server.algorithms.dqn.network import (
     DQNGymClassicNet, TRAIN_CONFIG, MODEL_CONFIG, MAX_BUFFER_SIZE
 )
@@ -33,13 +34,15 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
 
     def generate_grads(self, samples, model_dict):
         """将样本写入经验池，采样若干 minibatch 重复反传，返回 ``[grads]`` 与当前训练版本。"""
-        s_states = np.array([s[0] for s in samples])
-        s_actions = np.array([s[1] for s in samples])
-        s_rewards = np.array([s[2] for s in samples])
-        s_dones = np.array([s[3] for s in samples], dtype=np.bool_)
-
-        for state, action, reward, done, next_state in zip(s_states[:-1], s_actions[:-1], s_rewards[:-1], s_dones[:-1], s_states[1:]):
-            exp = Experience(state, action, reward, done, next_state)
+        parsed = parse_dqn_samples(samples)
+        for i in range(len(parsed["states"])):
+            if not parsed["has_next"][i]:
+                continue
+            exp = Experience(
+                parsed["states"][i], parsed["actions"][i], parsed["rewards"][i],
+                bool(parsed["done"][i]), parsed["next_states"][i],
+                bool(parsed["terminated"][i]), bool(parsed["truncated"][i]),
+            )
             self.exps_buffer.append(exp)
 
         if len(self.exps_buffer) < self.batch_size:
@@ -52,12 +55,14 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
         self.calculate_net.zero_grad()
 
         for _ in range(self.num_repeat):
-            s_states, s_actions, s_rewards, s_dones, s_next_states = self.exps_buffer.sample(self.batch_size)
+            (s_states, s_actions, s_rewards, s_dones, s_next_states,
+             s_terminated, s_truncated) = self.exps_buffer.sample_transitions(self.batch_size)
 
             states_v = torch.Tensor(s_states)
             actions_v = torch.tensor(s_actions)
             rewards_v = torch.Tensor(s_rewards)
             next_states_v = torch.Tensor(s_next_states)
+            terminated_v = torch.from_numpy(s_terminated).bool()
 
             q_values: torch.Tensor = self.calculate_net.get_q_values(states_v)
             q_values = q_values.gather(1, actions_v.unsqueeze(-1)).squeeze(-1)
@@ -67,7 +72,9 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
                 expected_actions = torch.max(next_q_values, 1)[1]
                 target_next_q_values: torch.Tensor = self.target_net.get_q_values(next_states_v)
                 target_next_q_values = target_next_q_values.gather(1, expected_actions.unsqueeze(1)).squeeze(1)
-                target_next_q_values[torch.from_numpy(s_dones).bool()] = 0.0
+                # Only true termination stops bootstrap; truncation bootstraps
+                # from the explicit final observation stored in next_states.
+                target_next_q_values[terminated_v] = 0.0
                 expected_q_values = rewards_v + self.gamma * target_next_q_values
 
             loss = F.mse_loss(q_values, expected_q_values) / self.num_repeat
