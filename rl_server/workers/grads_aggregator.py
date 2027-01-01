@@ -3,6 +3,8 @@
 """
 import collections
 import copy
+import os
+import uuid
 
 import numpy as np
 import time
@@ -85,8 +87,21 @@ class GradsAggregator:
         self.model_redis = RedisCache(self.log, model_redis_config)
         # Run isolation is controlled by the configured Redis namespace.
 
+        self.lease_ttl_ms = int(model_redis_config.get('lease_ttl_ms', 30000))
+        self.lease_renew_interval = max(0.0, self.lease_ttl_ms / 3000.0)
+        self.publisher_owner = f"pid-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.fencing_token = self.model_redis.acquire_publisher_lease(
+            self.publisher_owner, self.lease_ttl_ms)
+        if self.fencing_token is None:
+            raise RuntimeError("Unable to acquire publisher lease")
+        self.last_lease_renew = time.time()
+        self.last_publish_error = None
+
         self.model_redis.set_exit_flag(False)
-        if not self.model_redis.set_train_version_model(self.current_train_version, self.grads_net):
+        if not self.model_redis.set_train_version_model(
+                self.current_train_version, self.grads_net,
+                lease_owner=self.publisher_owner, fencing_token=self.fencing_token,
+                lease_ttl_ms=self.lease_ttl_ms):
             raise RuntimeError("Unable to publish initial model snapshot")
 
     def _accept_gradients(self, grads, grads_version) -> bool:
@@ -136,9 +151,17 @@ class GradsAggregator:
             if not self.model_redis.set_exit_flag(1):
                 raise RuntimeError("set_exit_flag failed")
 
+        def _release_lease():
+            if (getattr(self, 'publisher_owner', None)
+                    and getattr(self, 'fencing_token', None) is not None):
+                if not self.model_redis.release_publisher_lease(
+                        self.publisher_owner, self.fencing_token):
+                    self.log.warning("shutdown release_publisher_lease returned False")
+
         steps = (
             ("save_model", _save),
             ("set_exit_flag", _set_exit),
+            ("release_lease", _release_lease),
             ("close_redis", self._close_redis),
         )
         for name, action in steps:
@@ -255,9 +278,32 @@ class GradsAggregator:
         max_failures = max(1, int(getattr(self, 'max_consecutive_failures', 3)))
         pending_receipts = []
         fatal_error = None
+        last_lease_renew = float(getattr(self, 'last_lease_renew', time.time()))
+        lease_renew_interval = float(getattr(
+            self, 'lease_renew_interval',
+            max(0.0, int(getattr(self, 'lease_ttl_ms', 30000)) / 3000.0)))
 
         while True:
             try:
+                if (getattr(self, 'publisher_owner', None)
+                        and getattr(self, 'fencing_token', None) is not None
+                        and time.time() - last_lease_renew >= lease_renew_interval):
+                    try:
+                        renewed = bool(self.model_redis.renew_publisher_lease(
+                            self.publisher_owner, self.fencing_token,
+                            getattr(self, 'lease_ttl_ms', 30000)))
+                    except Exception:
+                        self.log.exception("publisher lease renew failed")
+                        renewed = False
+                    if not renewed:
+                        self.log.error(
+                            f"publisher lease lost owner={self.publisher_owner} "
+                            f"token={self.fencing_token}; failing closed")
+                        self._shutdown(self.current_train_version, stats)
+                        fatal_error = RuntimeError("publisher lease lost")
+                        break
+                    last_lease_renew = time.time()
+
                 if should_exit() and not shutdown_started:
                     shutdown_started = True
                     self.log.log_info(
@@ -270,13 +316,30 @@ class GradsAggregator:
                     break
 
                 if pending_version is not None:
+                    publish_kwargs = {}
+                    if (getattr(self, 'publisher_owner', None)
+                            and getattr(self, 'fencing_token', None) is not None):
+                        publish_kwargs = {
+                            'lease_owner': self.publisher_owner,
+                            'fencing_token': self.fencing_token,
+                            'lease_ttl_ms': getattr(self, 'lease_ttl_ms', 30000),
+                        }
                     try:
                         published = self.model_redis.set_train_version_model(
-                            pending_version, self.grads_net
+                            pending_version, self.grads_net, **publish_kwargs
                         )
                     except Exception:
                         self.log.exception(f"publish snapshot failed version={pending_version}")
                         published = False
+                    if not published and getattr(
+                            self.model_redis, 'last_publish_error', None) == 'fenced_out':
+                        self.log.error(
+                            f"publish rejected by fencing token version={pending_version} "
+                            f"owner={getattr(self, 'publisher_owner', None)}")
+                        self._shutdown(self.current_train_version, stats)
+                        fatal_error = RuntimeError(
+                            "publisher lease fencing rejected publication")
+                        break
                     if published:
                         self.current_train_version = pending_version
                         pending_version = None

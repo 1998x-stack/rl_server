@@ -155,3 +155,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_td3.py`, TD3 smoke tests, trajectory contract tests.
 - Applicability: TD3 algorithm and any future TD3-like off-policy variant; checkpoints from the old hybrid revision are structurally incompatible and must not be silently treated as TD3-v2.
 - Reusable principle: structure tests that only check shapes can pass a completely wrong algorithm; assert target equations and update scheduling with hand-computed goldens. Pair every algorithm module with an explicit revision identifier.
+
+### GOTCHA-013 — Model publication needs a lease plus monotonic fencing token
+- ID / SHA / Issues: GOTCHA-013 / baseline `4babdbc` / R2-036
+- Invariant: only the current lease owner holding the current fencing token can publish `train_snapshot`/`TRAIN_VERSION`; stale/reassigned publishers fail closed; lease is renewed before expiry.
+- Reproduction: `tests/unit/test_golden_publisher_fencing.py` failed 3 cases baseline: no `acquire/renew/release_publisher_lease`; `set_train_version_model` had no fencing path; aggregator published with only `(version, model)` and on lost renew looped; stale token overwrite possible.
+- Root cause: publication transaction protected weights+version consistency but had no ownership/epoch; no lease key/fencing counter existed.
+- Rejected hypotheses: Redis single-key pipeline sufficient (it prevents torn snapshots but not two authorized writers); timestamp ordering (clock skew/false ties).
+- Fix: Redis `acquire_publisher_lease` (`SET NX PX`) + `INCR` fencing counter; `renew/release` verify owner+token via WATCH; `set_train_version_model(..., lease_owner, fencing_token)` re-validates owner+token inside WATCH before transactional snapshot/version write and records fencing metadata; aggregator acquires lease at init, renews at TTL/3, fails closed to shutdown on loss or `fenced_out`, and releases on shutdown; split-brain test proves stale token cannot publish or read new version.
+- Regression test: `tests/unit/test_golden_publisher_fencing.py`, existing aggregator/workers/production Redis tests.
+- Applicability: all model publishers/aggregators; design is cooperative software fencing, not hardware exclusivity.
+- Reusable principle: mutual exclusion needs both a time-bounded lease and a monotonic epoch checked in the same atomic publication transaction; checking ownership only at startup is a TOCTOU bug.

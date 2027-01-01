@@ -243,17 +243,115 @@ class RedisCache:
             self.log.exception("get_exit_flag failed")
             return None
 
+    @staticmethod
+    def _text(value):
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return value
+
+    def acquire_publisher_lease(self, owner_id: str, ttl_ms: int = 30000):
+        """Acquire exclusive publisher lease; returns monotonic fencing token."""
+        if not isinstance(owner_id, str) or not owner_id:
+            raise ValueError("publisher owner_id must be a non-empty string")
+        lease_key = self._key('publisher_lease')
+        fence_key = self._key('publisher_fencing')
+        try:
+            acquired = self.conn.set(lease_key, owner_id, nx=True, px=int(ttl_ms))
+            if not acquired:
+                return None
+            return int(self.conn.incr(fence_key))
+        except Exception:
+            self.log.exception("acquire_publisher_lease failed")
+            raise
+
+    def renew_publisher_lease(self, owner_id: str, token: int, ttl_ms: int = 30000) -> bool:
+        lease_key = self._key('publisher_lease')
+        fence_key = self._key('publisher_fencing')
+        for _ in range(WATCH_MAX_RETRIES):
+            try:
+                with self.conn.pipeline() as pipe:
+                    pipe.watch(lease_key, fence_key)
+                    owner = self._text(pipe.get(lease_key))
+                    current = pipe.get(fence_key)
+                    if owner != owner_id or current is None or int(current) != int(token):
+                        pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.pexpire(lease_key, int(ttl_ms))
+                    pipe.execute()
+                    return True
+            except redis.WatchError:
+                continue
+            except Exception:
+                self.log.exception("renew_publisher_lease failed")
+                return False
+        return False
+
+    def release_publisher_lease(self, owner_id: str, token: int) -> bool:
+        lease_key = self._key('publisher_lease')
+        fence_key = self._key('publisher_fencing')
+        for _ in range(WATCH_MAX_RETRIES):
+            try:
+                with self.conn.pipeline() as pipe:
+                    pipe.watch(lease_key, fence_key)
+                    owner = self._text(pipe.get(lease_key))
+                    current = pipe.get(fence_key)
+                    if owner != owner_id or current is None or int(current) != int(token):
+                        pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.delete(lease_key)
+                    pipe.execute()
+                    return True
+            except redis.WatchError:
+                continue
+            except Exception:
+                self.log.exception("release_publisher_lease failed")
+                return False
+        return False
+
     @_retry()
-    def set_train_version_model(self, version: int, model: nn.Module):
-        """Publish model weights and the corresponding version atomically."""
+    def set_train_version_model(self, version: int, model: nn.Module,
+                                lease_owner=None, fencing_token=None,
+                                lease_ttl_ms=None):
+        """Publish model weights and version atomically; fenced when lease given."""
         try:
             snapshot = {
                 'version': int(version),
                 'state_dict': {k: v.detach().cpu() for k, v in model.state_dict().items()},
             }
+            if fencing_token is not None:
+                snapshot['fencing_token'] = int(fencing_token)
+                snapshot['publisher'] = lease_owner
             buffer = io.BytesIO()
             torch.save(snapshot, buffer)
             payload = zlib.compress(buffer.getvalue())
+            if lease_owner is not None or fencing_token is not None:
+                lease_key = self._key('publisher_lease')
+                fence_key = self._key('publisher_fencing')
+                for _ in range(WATCH_MAX_RETRIES):
+                    try:
+                        with self.conn.pipeline() as pipe:
+                            pipe.watch(lease_key, fence_key)
+                            owner = self._text(pipe.get(lease_key))
+                            current = pipe.get(fence_key)
+                            if (owner != lease_owner or current is None
+                                    or int(current) != int(fencing_token)):
+                                pipe.unwatch()
+                                self.last_publish_error = 'fenced_out'
+                                return False
+                            pipe.multi()
+                            pipe.set(self._key('train_snapshot'), payload)
+                            pipe.set(self._key(self.train_model_name), payload)
+                            pipe.set(self._key(self.train_version_name), int(version))
+                            if lease_ttl_ms is not None:
+                                pipe.pexpire(lease_key, int(lease_ttl_ms))
+                            pipe.execute()
+                        self.last_publish_error = None
+                        return True
+                    except redis.WatchError:
+                        continue
+                raise RedisTransportError("publish watch contention retries exhausted")
             with self.conn.pipeline(transaction=True) as pipe:
                 pipe.set(self._key('train_snapshot'), payload)
                 pipe.set(self._key(self.train_model_name), payload)
@@ -261,6 +359,8 @@ class RedisCache:
                 pipe.execute()
             return True
         except redis.ConnectionError:
+            raise
+        except RedisTransportError:
             raise
         except Exception:
             self.log.exception("set_train_version_model failed")
