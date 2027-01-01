@@ -40,7 +40,7 @@ is updated as evidence lands; the authoritative gate table lives in
 ## Final verification (2027-01-01, HEAD after R2 fixes + validation)
 
 - `python3 -m compileall -q rl_server tests scripts` -> rc 0.
-- `CUDA_VISIBLE_DEVICES="" python3 -m pytest tests -q` -> **377 passed in 38.41s** (`.state/evidence/pytest_final.log`).
+- `CUDA_VISIBLE_DEVICES="" python3 -m pytest tests -q` -> **377 passed in 37.34s** (`.state/evidence/pytest_final.log`).
 - Math/golden subset -> 147 passed (`.state/evidence/a1_math_golden.log`).
 - Reliability/fault subset -> 82 passed (`.state/evidence/a2_reliability.log`).
 - E2E local CPU training -> 259 versions accepted/rejected=259/0, clean SIGTERM shutdown
