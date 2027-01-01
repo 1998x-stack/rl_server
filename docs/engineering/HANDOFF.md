@@ -1,55 +1,53 @@
 # Recovery Handoff
 
-## Current state (2027-01-01T15:20Z)
+## Current state (2027-01-01T17:00Z)
 
 - Worktree: `/workspace/data/xieming/codes/rl_server-recovery`
-- Branch: `recovery/r2-v2.1`
-- HEAD: `b444a7c19291bbe2bbe4fa5ab37a585b87f50860` (baseline `649aade9...` + evidence zip upload)
-- Authoritative ledger: `.state/recovery.sqlite3` (schema v1, WAL, FK on)
-- Derived status: `.state/status.json`
-- Locks: `.state/locks/ledger.lock` (flock single-writer)
-- Evidence: `.state/evidence/` (archive extraction, baseline, reproduction)
-- Runs: `runs/<run-id>/` (ignored artifacts; compact manifests tracked in ledger)
-- Matrix: `docs/engineering/R2_RECOVERY_MATRIX.md` (49 issues reconciled)
-- Gotchas: `docs/engineering/GOTCHAS.md`
+- Branch: `recovery/r2-v2.1` (never merged to main, never force-pushed, baseline `649aade9...` untouched)
+- HEAD: latest commit after `852f01f` (R2 fixes 001-050 + validation docs; see `git log --oneline b444a7c..HEAD`)
+- Authoritative ledger: `.state/recovery.sqlite3` (schema v1, WAL, FK on, 50/50 issues CLOSED/TERMINAL, all commit intents acknowledged)
+- Derived status: `.state/status.json`; locks `.state/locks/ledger.lock`
+- Evidence: `.state/evidence/` (baseline, R2 archive, reproduction, A1/A2 tests, A3 E2E, MuJoCo E0-E4, GPU occupancy snapshot)
+- Runs: `runs/` and `models/` ignored artifacts; compact manifests/results copied into `.state/evidence/`
+- Matrix: `docs/engineering/R2_RECOVERY_MATRIX.md` (re-rendered from ledger)
+- Gotchas: `docs/engineering/GOTCHAS.md` (GOTCHA-001..022)
 - Contracts: `MATHEMATICAL_CONTRACTS.md`, `DISTRIBUTED_CONTRACTS.md`
-- Acceptance: `ACCEPTANCE.md`; MuJoCo plan: `MUJOCO_VALIDATION.md`
+- Acceptance: `ACCEPTANCE.md`; MuJoCo preregistration/results: `MUJOCO_VALIDATION.md`
 
-## Baseline evidence
+## Gate status (executed evidence only)
 
-- Archive blob SHA verified: `9121a070f74d1d1d92860d091a06d5c0c9fd420d`.
-- Fresh host: Python 3.10.12, torch 2.10.0+cu128, gymnasium 1.3.0, mujoco
-  3.10.0, numpy 2.2.6, pytest 9.1.1, redis 5.3.1, fakeredis 2.37.0.
-- `pytest tests -q`: 239 passed (12.69s).
-- `compileall`: rc 0.
-- Independent R2 reproduction: 23/23 observed findings reproduced (21 unique
-  defects + golden lock R2-006 verified correct).
+- A0 Provenance: PASS
+- A1 Mathematics: PASS (139 golden/math tests; full suite 366 passed)
+- A2 Reliability: PASS (70 reliability/fault tests; full suite 366 passed)
+- A3 E2E: PASS (DQNGymClassic CPU: 259 versions, clean shutdown exit 0, checker version 259 episodes=2)
+- A4 Science: PASS (preregistered CPU MuJoCo E0/E1 all 5 envs, E2 diagnostics,
+  E3b 3 dev seeds PASS learning signal, E4 5 frozen seeds PASS promotion criterion
+  with CI caveat; Swimmer E3 negative/INCONCLUSIVE reported; historical compare NOT_RUN)
+- A5 GPU: BLOCKED (all 8 shared A100 GPUs occupied by other users, 6.7–57.1 GiB;
+  no owned device; code-level device/dtype fixes validated on CPU/meta only)
+- A6 Scale: BLOCKED (multi-GPU/scale/endurance not admitted on shared host)
 
-## Environment safety
+## Safety / cleanup
 
-- Shared 8x A100 host; GPU 0 held ~52.2 GiB other-user memory. Recovery runs
-  force CPU (`training.device: cpu`, `CUDA_VISIBLE_DEVICES=""` in probes).
-- Never kill unrelated processes or reset GPUs; GPU admission requires a
-  cooperative lease and preallocation recheck. No GPU gate has passed.
+- All recovery commands used `CUDA_VISIBLE_DEVICES=""`; no GPU allocations, no GPU resets,
+  no unrelated processes killed, no shared Redis used (fakeredis/in-process only).
+- `.state/`, logs, checkpoints, models, runs, caches excluded from Git; worktree clean.
+- No secrets committed; pre-existing `eval/` baseline untouched.
 
 ## Restart procedure
 
-1. Re-read `docs/engineering/PROMPT_V2.1.md`, `AGENTS.md`, `CLAUDE.md`.
-2. Read this handoff and `docs/engineering/R2_RECOVERY_MATRIX.md`.
-3. Inspect `git status`, `git log -3`, and query `.state/recovery.sqlite3`
-   (issues, commit_intents, leases, gates). Adopt/reconcile any committed SHA;
-   quarantine divergent state.
-4. Re-run baseline if host/environment may have changed; never reuse
-   historical evidence as current evidence.
-5. Resume snowball loop at highest priority open P0.
+1. Re-read `docs/engineering/PROMPT_V2.1.md`, `AGENTS.md`, `CLAUDE.md`, this handoff, and `R2_RECOVERY_MATRIX.md`.
+2. Inspect `git status`, `git log -5`, and query `.state/recovery.sqlite3` (issues, gates,
+   commit_intents, experiments). Adopt matching commits; never duplicate acknowledged intents.
+3. Verify fresh environment/GPU occupancy before any experiment; re-run full pytest if host changed.
+4. Resume only blocked gates if GPU ownership/capacity is explicitly granted:
+   - A5: rerun actual CUDA device/dtype checks under cooperative UUID lease after 60s observation,
+     <=4 GiB allocation, >=8 GiB reserve, preallocation recheck.
+   - A6: staged scale 1->2->4->8 GPUs + 15 min/1h endurance after A5 passes.
+   - Optional E5 endurance/recovery on CPU/owned resources.
 
-## Next actions
+## Remaining work / blockers
 
-1. Fix P0 mathematics batch: DQN dueling centering (R2-001), SAC soft target
-   entropy (R2-002), PPO final-transition GAE + joint ratio (R2-010/020),
-   MaskedCategorical entropy (R2-017), device safety (R2-018).
-2. Fix atomic updates: aggregator publish-after-failure (R2-003), gradient
-   overflow (R2-004), assembler partial mutation (R2-007), checkpoint partial
-   load (R2-016), train loop version advance (R2-029).
-3. Continue through trajectories, distributed reliability, TD3 rewrite, GPU
-   correctness, then CPU MuJoCo E0–E3 validation and A3 E2E.
+- A5 actual GPU checks blocked by shared-host GPU occupancy/ownership uncertainty.
+- A6 scale and E5 endurance blocked behind A5 / not justified without owned GPU budget.
+- Historical noninferiority MuJoCo comparison INCONCLUSIVE/NOT_RUN due no matched historical data.

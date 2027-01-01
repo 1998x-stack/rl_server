@@ -163,3 +163,47 @@ SD, SE, 95% t confidence interval, aggregate sample efficiency (steps/sec) and
 failure count. Promotion/noninferiority criteria fixed now: all runs finite/no
 crash; mean post > mean random + 10.0; mean paired post-pre > 10.0; >=4/5 seeds
 improve over their pre-policy. No cherry-picking; all five seeds included.
+
+## E4 frozen final result (executed 2027-01-01T16:57Z)
+
+All 5 final seeds (401/502/603/704/805) completed 30 updates / 60,000 env
+steps with finite checks passing (`runs/mujoco/mujoco_E4_InvertedPendulum_seed*/result.json`,
+summary in `.state/evidence/mujoco/summary.json`). New independent eval seeds
+19001..19005:
+
+| Final seed | Pre | Post | Random | Post-Pre | Post-Random |
+| --- | --- | --- | --- | --- | --- |
+| 401 | 28.2 | 33.6 | 5.8 | +5.4 | +27.8 |
+| 502 | 7.4 | 13.0 | 5.8 | +5.6 | +7.2 |
+| 603 | 7.0 | 8.6 | 5.8 | +1.6 | +2.8 |
+| 704 | 20.0 | 49.0 | 5.8 | +29.0 | +43.2 |
+| 805 | 9.0 | 18.0 | 5.8 | +9.0 | +12.2 |
+
+Aggregate: post mean **24.44** (median 18.0, SD 16.66), pre mean **14.32**,
+random mean **5.80**; paired post-pre mean **+10.12** (SD 10.87, SE 4.86,
+95% t CI **[-3.38, +23.62]**); 5/5 seeds improved; aggregate throughput
+**7,755 env steps/s** across 5 concurrent single-thread CPU runs (each run
+~7.5–7.9 s, 60k steps). Fails/no failures: 0 failures; all finite.
+Preregistered promotion/noninferiority criterion **PASSED** (mean post 24.44 >
+5.80+10 = 15.80; paired post-pre +10.12 > 10; 5/5 improve), with the caveat
+that the 95% CI for the paired difference crosses zero (modest sample size,
+high seed variance), so the learning signal is **supported but not strong**.
+No cherry-picking: all five seeds are reported.
+
+### Stage status summary
+
+| Stage | Status | Evidence |
+| --- | --- | --- |
+| E0 | PASS (5/5 envs: 100 finite steps, exact v4 IDs) | `.state/evidence/mujoco/mujoco_E0_*` |
+| E1 | PASS (5/5 envs: 2000 valid finite steps, autorereset) | `.state/evidence/mujoco/mujoco_E1_*` |
+| E2 | PASS diagnostics (10k Swimmer, finite; post-pre -19.68) | `.state/evidence/mujoco/mujoco_E2_Swimmer_seed0` |
+| E3 | INCONCLUSIVE/negative on Swimmer (copy: `mujoco_E3_Swimmer_*`) | `.state/evidence/mujoco/mujoco_E3_Swimmer_*` |
+| E3b | PASS learning signal (InvertedPendulum 3 dev seeds; mean post 27.2 vs random 6.0, paired +14.07) | `.state/evidence/mujoco/mujoco_E3b_*` |
+| E4 | PASS frozen 5-seed promotion criterion (mean post 24.44, 5/5 improved, CI caveat) | `.state/evidence/mujoco/mujoco_E4_*`, `summary.json` |
+| E5 | NOT_RUN (no 15-min endurance run executed; A6 blocked by shared-GPU safety boundary) | - |
+
+Historical noninferiority remains NOT_RUN/INCONCLUSIVE: the R2 evidence archive
+contains no matched historical MuJoCo baseline; no claim of superiority over
+historical behavior is made. GPU was not touched: live `nvidia-smi` snapshot
+`.state/evidence/gpu/nvidia_smi_20270101.txt` shows all 8 GPUs with other
+users' allocations (6.7–57.1 GiB) and no free/owned device.
