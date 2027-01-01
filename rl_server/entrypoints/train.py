@@ -22,11 +22,18 @@ from rl_server.core.gradient_contract import (
 )
 from rl_server.config.loader import load_config
 from rl_server.algorithms import create_net, set_device
-from rl_server.core.optim import trainable_parameters
+from rl_server.core.optim import apply_update_atomic, trainable_parameters
 from rl_server.workers.sampler import SamplerWorker
 from rl_server.workers.trainer import TrainerWorker
 from rl_server.workers.checker import CheckerWorker
 from tensorboardX import SummaryWriter
+
+
+def _commit_optimizer_update(net, current_version: int, grads_buffer) -> int:
+    """Atomically apply one update; return the new version only on success."""
+    next_version = current_version + 1
+    apply_update_atomic(net, next_version, grads_buffer)
+    return next_version
 
 
 def parse_args():
@@ -245,6 +252,7 @@ def main():
     training_started = time.time()
     last_progress_ts = training_started
     shutdown_started = False
+    failed_update_streak = 0
     latest_metrics = None
 
     def _shutdown(reason):
@@ -288,8 +296,25 @@ def main():
                 break
 
             if grads_count >= num_update_grads:
-                current_train_version += 1
-                train_net.update_state(current_train_version, grads_buffer)
+                try:
+                    next_version = _commit_optimizer_update(
+                        train_net, current_train_version, grads_buffer)
+                except Exception:
+                    train_log.exception(
+                        f"optimizer update failed current_version={current_train_version}")
+                    grads_count = 0
+                    grads_buffer = None
+                    failed_update_streak += 1
+                    if failed_update_streak >= 3:
+                        train_log.error(
+                            f"aborting: repeated optimizer update failures "
+                            f"count={failed_update_streak} version={current_train_version}")
+                        shutdown_started = True
+                        _shutdown("update_failed")
+                        raise SystemExit(1)
+                    continue
+                failed_update_streak = 0
+                current_train_version = next_version
                 model_dict['TRAIN_VERSION'] = current_train_version
 
                 # 指标随梯度批次而来：每个版本都能拿到自己的 loss/norm（原先靠版本对号，只有 1/N 命中）。
@@ -504,16 +529,6 @@ def _reason_hint(reason: str) -> str:
         'non_float_dtype': 'gradient dtype is not floating point',
         'not_sequence': 'gradient payload is not a list/tuple',
     }.get(reason, 'inspect the producing calculator')
-
-
-def _suggested_lag(grads_per_batch) -> str:
-    """给出能覆盖整批梯度的 ``max_gradient_lag`` 建议值。
-
-    用**观察到的最大批次**而不是均值：均值里混着"还在生产中"的半批，会低估。
-    """
-    if not grads_per_batch:
-        return "?"
-    return str(max(1, max(grads_per_batch.values()) - 1))
 
 
 def _check_backlog(depth, capacity, log, num_trainers: int) -> None:

@@ -163,7 +163,8 @@ class TrainerWorker:
                 # 写清阶段，否则合并后的 traceback 无法判断是取样本还是算梯度出错。
                 self.log.exception(f'trainer loop trainer={self.trainer_id}')
                 continue
-                self.log.log_info(
+
+        self.log.log_info(
             f'trainer exit pid={os.getpid()} trainer={self.trainer_id} batches={batches} '
             f'queue_full_waits={self._queue_full_waits}'
         )

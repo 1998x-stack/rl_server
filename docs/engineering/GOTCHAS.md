@@ -122,3 +122,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_trajectory_contract.py`, `tests/unit/test_golden_sac.py`, updated integration sample-contract assertions.
 - Applicability: all algorithms/workers/off-policy replay and future V3 trajectory integration.
 - Reusable principle: keep the legacy field only as a compatibility view; make the authoritative boundary identity explicit, and never reconstruct next observations from adjacent batch rows when an explicit one exists.
+
+### GOTCHA-010 — Increment committed version only after atomic rollback-safe update; exit logs must be reachable
+- ID / SHA / Issues: GOTCHA-010 / baseline `bb3ef42` / R2-029, R2-030, R2-031
+- Invariant: train-loop `current_train_version` changes only after `update_state` returns finite parameters; partial mutation rolls back; repeated failures fail closed; exactly one `_suggested_lag`; trainer emits exit telemetry.
+- Reproduction: `tests/unit/test_golden_train_atomicity.py` failed 5 cases: no atomic helper existed; partial update left weight mutated; non-finite update accepted; `inspect.getsource` found two `_suggested_lag` definitions; trainer exit log absent after immediate exit.
+- Root cause: main loop incremented `current_train_version` before calling `update_state` and retried on the broad `except`; duplicate helper definitions shadowed each other; exit `log_info` was placed after `continue` inside the `except` block.
+- Rejected hypotheses: outer broad except re-entry (fixed earlier); worker exit logging was "not needed" (hides lifecycle failure).
+- Fix: shared `apply_update_atomic` in `core/optim.py` (snapshot weights+optimizer, rollback on exception/non-finite); `train._commit_optimizer_update` advances version only after success, drops batch and aborts after 3 consecutive failures; removed shadowed `_suggested_lag`; moved trainer exit log after loop.
+- Regression test: `tests/unit/test_golden_train_atomicity.py`, existing shutdown/aggregator tests.
+- Applicability: every training loop applying aggregated gradients; all worker lifecycle telemetry.
+- Reusable principle: make version advancement a return value of a successful operation, not a pre-increment side effect; grep/lint duplicate definitions and unreachable statements during review.

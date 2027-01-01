@@ -8,6 +8,7 @@
 2. **不可训练参数**（例如 SAC 的目标 critic）不能进入梯度聚合：聚合契约要求
    ``len(grads) == len(params)``，混进目标网络会让整批梯度因长度不匹配被拒。
 """
+import copy
 from typing import Iterable, List, Sequence
 
 import numpy as np
@@ -108,3 +109,65 @@ def default_device(model: torch.nn.Module) -> torch.device:
     for param in model.parameters():
         return param.device
     return torch.device('cpu')
+
+
+def snapshot_training_state(model: torch.nn.Module):
+    """Snapshot model weights and cached optimizer state for rollback."""
+    state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    opt_states = {}
+    cache = getattr(model, '_rl_optimizers', None)
+    if isinstance(cache, dict):
+        for name, entry in cache.items():
+            try:
+                fingerprint, optimizer = entry
+                opt_states[name] = (fingerprint, copy.deepcopy(optimizer.state_dict()))
+            except Exception:
+                continue
+    return state, opt_states
+
+
+def restore_training_state(model: torch.nn.Module, snapshot) -> bool:
+    """Best-effort restore of weights and optimizer moments. Returns success."""
+    state, opt_states = snapshot
+    ok = True
+    try:
+        model.load_state_dict(state)
+    except Exception:
+        ok = False
+    cache = getattr(model, '_rl_optimizers', None)
+    if isinstance(cache, dict):
+        for name in list(cache.keys()):
+            if name not in opt_states:
+                cache.pop(name, None)
+        for name, (fingerprint, state_dict) in opt_states.items():
+            entry = cache.get(name)
+            if entry is None:
+                continue
+            try:
+                stored_fp, optimizer = entry
+                if stored_fp == fingerprint:
+                    optimizer.load_state_dict(state_dict)
+            except Exception:
+                cache.pop(name, None)
+                ok = False
+    return ok
+
+
+def parameters_are_finite(model: torch.nn.Module) -> bool:
+    try:
+        return all(bool(np.isfinite(p.detach().cpu().numpy()).all())
+                   for p in model.parameters())
+    except Exception:
+        return False
+
+
+def apply_update_atomic(model: torch.nn.Module, version: int, grads_buffer) -> None:
+    """Apply an optimizer update or roll back on exception/non-finite result."""
+    snapshot = snapshot_training_state(model)
+    try:
+        model.update_state(version, grads_buffer)
+        if not parameters_are_finite(model):
+            raise FloatingPointError("optimizer update produced non-finite parameters")
+    except Exception:
+        restore_training_state(model, snapshot)
+        raise
