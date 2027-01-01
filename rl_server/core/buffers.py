@@ -60,20 +60,39 @@ class ExperienceBuffer:
 
     def sample_transitions(self, batch_size: int):
         """Sample transitions including explicit terminated/truncated flags."""
-        indices = np.random.choice(len(self.buffer), batch_size, replace=False)
+        size = len(self.buffer)
+        if batch_size > size:
+            raise ValueError(
+                "Cannot take a larger sample than population when 'replace=False'"
+            )
+        if batch_size <= 0:
+            empty = np.array([])
+            return empty, empty, empty, empty, empty, empty.copy(), empty.copy()
+        # Uniform without replacement using first-occurrence rejection sampling:
+        # much faster than legacy RandomState.choice(replace=False), same distribution.
+        indices = list(dict.fromkeys(
+            np.random.randint(0, size, size=batch_size).tolist()
+        ))
+        if len(indices) < batch_size:
+            seen = set(indices)
+            while len(indices) < batch_size:
+                candidate = int(np.random.randint(0, size))
+                if candidate not in seen:
+                    seen.add(candidate)
+                    indices.append(candidate)
         rows = [self.buffer[idx] for idx in indices]
-        states = np.array([row.state for row in rows])
-        actions = np.array([row.action for row in rows])
-        rewards = np.array([row.reward for row in rows])
-        dones = np.array([row.done for row in rows])
-        next_states = np.array([row.next_state for row in rows])
-        terminated = np.array([
-            bool(row.done) if getattr(row, 'terminated', None) is None
-            else bool(row.terminated)
-            for row in rows
-        ])
-        truncated = np.array([bool(getattr(row, 'truncated', False)) for row in rows])
-        return states, actions, rewards, dones, next_states, terminated, truncated
+        states, actions, rewards, dones, next_states, terminated_raw, truncated_raw = zip(*rows)
+        terminated = np.asarray(terminated_raw, dtype=bool)
+        if any(value is None for value in terminated_raw):
+            terminated = np.asarray([
+                bool(done) if term is None else bool(term)
+                for done, term in zip(dones, terminated_raw)
+            ], dtype=bool)
+        return (
+            np.asarray(states), np.asarray(actions), np.asarray(rewards),
+            np.asarray(dones), np.asarray(next_states), terminated,
+            np.asarray(truncated_raw, dtype=bool),
+        )
 
 
 class TrajectoryBuffer:

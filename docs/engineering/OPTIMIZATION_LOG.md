@@ -109,3 +109,26 @@ unless an explicit justified decision is recorded below.
 - After: 0.7073 +/- 0.0087 ms/call (spread 1.2%)
 - Result: **KEEP** — 1.80x faster (44.6% latency reduction), rollback
   isolation/restore semantics preserved.
+
+## Optimization 4 — Faster uniform replay sampling in `ExperienceBuffer.sample_transitions` (V3-012)
+
+- Hypothesis: `sample_transitions` is called 64x per DQN gradient batch and
+  spends ~45% of its time in legacy `np.random.choice(..., replace=False)`
+  (permutation) plus per-field list comprehensions. Uniform sampling without
+  replacement via first-occurrence rejection sampling (`randint` + order-
+  preserving dedup) has the same distribution and avoids the permutation cost;
+  `zip(*rows)` builds field tuples once.
+- Patch: `rl_server/core/buffers.py` — rejection sampling (uniform without
+  replacement; retains insufficient-data `ValueError`), `zip(*rows)` field
+  extraction, preserves legacy `terminated is None -> done` fallback.
+- Note: RNG consumption differs from legacy permutation while the sampling
+  distribution (uniform without replacement) is unchanged.
+- Regression tests: added
+  `tests/unit/test_exps.py::test_sample_transitions_unique_and_respects_boundary_flags`
+  and `test_sample_transitions_legacy_none_terminated_falls_back_to_done`;
+  replay/buffers/DQN/SAC/TD3/trajectory subset 37 -> 39 passed.
+- Benchmark command:
+  `CUDA_VISIBLE_DEVICES="" python3 scripts/bench_core.py --repeats 5 --cases replay_sample_transitions --json-out .state/evidence/v3/bench_opt4_replay.json`
+- Before: 0.6381 +/- 0.0106 ms/call (spread 1.7%)
+- After: 0.3018 +/- 0.0062 ms/call (spread 2.0%)
+- Result: **KEEP** — 2.11x faster (52.7% latency reduction).
