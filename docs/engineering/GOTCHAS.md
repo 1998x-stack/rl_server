@@ -177,3 +177,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_checkpoint_resume.py` (version int, collision, exact weights/optimizer/RNG/counters/policy, incompatible metadata no mutation, corrupt blob fail closed, legacy warm start, disk exhaustion cleanup), updated existing checkpoint/integration tests.
 - Applicability: all checkpoint writers/loaders and future resume tooling.
 - Reusable principle: resume is a compatibility contract, not just `load_state_dict`; validate metadata and shapes before mutation, encode auxiliary state through a safe format, and sync/atomic-rename for durability.
+
+### GOTCHA-015 — Target sync belongs to global version; exploration belongs to each environment
+- ID / SHA / Issues: GOTCHA-015 / baseline `073b2bb` / R2-023, R2-024, R2-041
+- Invariant: DQN target network initializes from the shared model and synchronizes on committed global version multiples (`TRAIN_VERSION % target_interval == 0`), never on a local trainer counter; epsilon-greedy draws an independent exploration mask per environment; gradient lists iterate `trainable_parameters` in order.
+- Reproduction: `tests/unit/test_golden_dqn_controls.py` failed baseline: target_net was random and synced on local call #0 regardless version; scalar `np.random.random()` made `[0,0]` under per-row mask `[0.1,0.9]`; PPO frozen-parameter case violated length contract (already repaired in R2-010 commit, pinned here).
+- Root cause: per-trainer `update_version` incremented per batch; `if np.random.random() > self.epsilon` chose mode for entire batch; PPO iterated `parameters()` instead of trainable contract.
+- Rejected hypotheses: target staleness acceptable because "10 batches is roughly 10 versions" (false with multiple trainers or batch gradients); marginal vs joint epsilon distribution equivalent (correlation differs, and shared RNG couples lanes).
+- Fix: DQN classic/Atari targets initialized from share model and synced when global `train_version % version_diff == 0`; DQN classic/Atari explore with per-state random mask; Atari grads use `trainable_parameters`; PPO Normal already migrated.
+- Regression test: `tests/unit/test_golden_dqn_controls.py`, existing DQN tests.
+- Applicability: all off-policy target networks and batched action selectors.
+- Reusable principle: scheduling keyed to worker-local counters drifts under concurrency—use a global monotonic version. Vectorize exploration as per-row randomness, not one global coin flip.

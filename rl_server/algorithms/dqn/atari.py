@@ -194,10 +194,12 @@ class AtariDQNAgent(AlgoBaseAgent):
     @torch.no_grad()
     def _get_sample_actions(self, states):
         t_states = torch.FloatTensor(np.array(states))
-        if np.random.random() > self.epsilon:
-            actions = self.sample_net(t_states).cpu().numpy()
-        else:
-            actions = np.random.choice(self.act_dim, size=len(states))
+        actions = np.asarray(self.sample_net(t_states).cpu().numpy())
+        if self.epsilon > 0:
+            explore = np.random.random(size=len(states)) < self.epsilon
+            if explore.any():
+                actions = np.array(actions, copy=True)
+                actions[explore] = np.random.choice(self.act_dim, size=int(explore.sum()))
         return actions
 
     @torch.no_grad()
@@ -212,6 +214,7 @@ class AtariDQNCalculate(AlgoBaseCalculate):
         self.share_model = SHARE_MODEL
         self.calculate_net = AtariDQNNet()
         self.target_net = AtariDQNNet()
+        self.target_net.load_state_dict(SHARE_MODEL.state_dict())
         self.exps_buffer = ExperienceBuffer(capacity=MAX_BUFFER_SIZE)
 
         self.gamma = TRAIN_CONFIG['GAMMA']
@@ -234,8 +237,9 @@ class AtariDQNCalculate(AlgoBaseCalculate):
         if len(self.exps_buffer) < self.batch_size:
             raise ValueError("exps is not Enough")
 
+        train_version = int(model_dict['TRAIN_VERSION'])
         self.calculate_net.load_state_dict(self.share_model.state_dict())
-        if self.update_version % self.version_diff == 0:
+        if train_version % self.version_diff == 0:
             self.target_net.load_state_dict(self.calculate_net.state_dict())
 
         self.calculate_net.zero_grad()
@@ -275,7 +279,7 @@ class AtariDQNCalculate(AlgoBaseCalculate):
         grads = [
             param.grad.data.cpu().numpy()
             if param.grad is not None else None
-            for param in self.calculate_net.parameters()
+            for param in trainable_parameters(self.calculate_net)
         ]
         self.update_version += 1
         model_dict['trainer_metrics'] = {

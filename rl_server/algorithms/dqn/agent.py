@@ -89,13 +89,14 @@ class DQNGymClassicAgent(AlgoBaseAgent):
 
     @torch.no_grad()
     def _get_sample_actions(self, states):
-        """批量状态 -> 贪心或随机动作（训练探索）。"""
+        """批量状态 -> 每个环境独立 epsilon-greedy 动作（训练探索）。"""
         t_states = torch.from_numpy(np.asarray(states))
-        if np.random.random() > self.epsilon:
-            actions = self.sample_net(t_states)
-            actions = actions.cpu().numpy()
-        else:
-            actions = np.random.choice(self.ACT_DIM, size=t_states.shape[0])
+        actions = np.asarray(self.sample_net(t_states).cpu().numpy())
+        if self.epsilon > 0:
+            explore = np.random.random(size=t_states.shape[0]) < self.epsilon
+            if explore.any():
+                actions = np.array(actions, copy=True)
+                actions[explore] = np.random.choice(self.ACT_DIM, size=int(explore.sum()))
         return actions
 
     @torch.no_grad()

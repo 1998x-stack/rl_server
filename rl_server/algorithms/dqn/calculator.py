@@ -24,6 +24,7 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
         self.share_model = SHARE_MODEL
         self.calculate_net = DQNGymClassicNet()
         self.target_net = DQNGymClassicNet()
+        self.target_net.load_state_dict(SHARE_MODEL.state_dict())
         self.exps_buffer = ExperienceBuffer(capacity=MAX_BUFFER_SIZE)
 
         self.gamma = self.train_config.GAMMA
@@ -48,8 +49,11 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
         if len(self.exps_buffer) < self.batch_size:
             raise ValueError("exps is not Enough")
 
+        train_version = int(model_dict['TRAIN_VERSION'])
         self.calculate_net.load_state_dict(self.share_model.state_dict())
-        if self.update_version % self.version_diff == 0:
+        # Target sync is a function of committed global version, not a local
+        # per-trainer batch counter.
+        if train_version % self.version_diff == 0:
             self.target_net.load_state_dict(self.calculate_net.state_dict())
 
         self.calculate_net.zero_grad()
