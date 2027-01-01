@@ -50,3 +50,47 @@ version qualification.
   sample efficiency, throughput, failure rate, resource cost.
 - Episodes are not independent training seeds; never cherry-pick.
 - Report INCONCLUSIVE when evidence is insufficient.
+
+## Preregistration (2027-01-01T16:45Z, base algorithm SHA `fecd098`)
+
+Registered before executing E1–E3 training runs. All runs are CPU-only
+(`CUDA_VISIBLE_DEVICES=""`, `training.device=cpu`) because live `nvidia-smi`
+showed every GPU occupied by other users (GPU0 52.2 GiB, min 6.7 GiB, no free
+device; shared-host admission rule forbids uncertain ownership).
+
+### Shared protocol
+
+- Harness: `scripts/mujoco_validation.py`; immutable provenance (`source_sha`,
+  command, env, hardware, timestamp, result sha256) in `runs/mujoco/<run-id>/manifest.json`.
+- Pinned dependencies (verified on this host): gymnasium 1.3.0, mujoco 3.10.0,
+  torch 2.10.0+cu128 (CPU execution), numpy 2.2.6.
+- Exact environment IDs: `Swimmer-v4`, `InvertedPendulum-v4`, `Hopper-v4`,
+  `HalfCheetah-v4`, `Ant-v4` (Gymnasium emits deprecation notices for v4 vs
+  v5; v4 IDs are kept explicit and results are not mixed with v5).
+- Determinism: seeds set via `setup_seed(derive_worker_seed("mujoco_train", seed, run_seed=seed))`,
+  one torch CPU thread; environment seeds `seed*1000+i`; evaluation envs are
+  separate objects with independent seeds and never used for training.
+- Evaluation protocol: deterministic policy output clipped to the environment
+  action bounds; 5 independent episodes per evaluation with seeds `9001..9005`,
+  max 1000 steps each; raw undiscounted returns reported per evaluation seed,
+  plus mean/median/SD/SE and paired differences. Random baseline uses
+  `RandomState(seed+17)` uniform actions on the same evaluation seeds.
+- Failure criteria: any non-finite observation/reward/action/gradient/parameter,
+  any crash, or an update not succeeding -> FAIL. No skipping or tolerance inflation.
+
+### Stages and budgets
+
+| Stage | Scope | Config | Budget | Promotion / pass criterion |
+| --- | --- | --- | --- | --- |
+| E0 | 5 envs (`RL_MUJOCO_ENV` each), seed 0 | random uniform actions | reset + 100 valid steps each | 100 finite steps, shapes/bounds match, no crash |
+| E1 | 5 envs, seed 0 | untrained PPO Normal inference (single env, autoreset) | 2000 steps each | 2000 valid finite steps, autoreset honored, throughput recorded |
+| E2 | `Swimmer-v4`, seed 0 | PPO Normal, 8 envs x 250 steps/update, defaults (`lr=2.5e-4`, `gamma=0.99`, `lambda=0.95`, `clip=0.2`, `ent=0.2`, `vf=4`, `PPO_LOSS_TYPE=prod`, hidden 32) | 10,000 env steps (5 updates) | diagnostics only: finite grads/updates, evaluation completes; no promotion claim |
+| E3 | `Swimmer-v4`, seeds 101/202/303 | same PPO Normal config; 8 envs x 250 steps/update | 60,000 env steps/seed (30 updates), 5 eval episodes/seed | Learning signal: all finite; mean post return > mean random + 10.0 AND mean paired post-pre > 10.0 AND >=2/3 seeds improve mean return over pre; otherwise learning claim is INCONCLUSIVE (results still reported) |
+| E4 | Frozen config, >=5 seeds | not registered yet (separate preregistration required) | not run | only after E3 passes |
+| E5 | Endurance/recovery | not registered yet | 15 min/1h+ staged | only after correctness gates |
+
+- Historical noninferiority: no matched historical MuJoCo run exists in the R2
+  evidence archive; therefore historical comparison is reported NOT_RUN /
+  INCONCLUSIVE and no superiority claim over historical results is made.
+- Tuning/final separation: E2 is diagnostic only; E3 thresholds above are fixed
+  before E3 execution and will not be tuned after observing E3 outcomes.
