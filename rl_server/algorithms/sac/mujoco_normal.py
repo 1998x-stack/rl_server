@@ -13,7 +13,7 @@ from torch.nn import functional as F
 from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
+from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters, validate_finite_gradients
 from rl_server.core.noisy import NoisyLinear
 from rl_server.core.buffers import Experience, ExperienceBuffer
 from rl_server.core.ppo_utils import parse_sac_transition_samples
@@ -506,6 +506,8 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
                             + gamma * (1.0 - t_terminated.unsqueeze(1).float()) * soft_value)
 
             q_loss = (F.mse_loss(q1_values, target_q) + F.mse_loss(q2_values, target_q)) / REPEAT_TIME
+            if not bool(torch.isfinite(q_loss).all()):
+                raise FloatingPointError("SAC q_loss is non-finite")
             q_loss.backward()
 
             # ---- actor：重参数化策略梯度 ----
@@ -525,6 +527,8 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
 
             q1_pi, q2_pi = self.calculate_net.get_q_values(t_states, pi_actions)
             actor_loss = (alpha * log_prob - torch.min(q1_pi, q2_pi)).mean() / REPEAT_TIME
+            if not bool(torch.isfinite(actor_loss).all()):
+                raise FloatingPointError("SAC actor_loss is non-finite")
             actor_loss.backward()
 
             for param in critic_params:
@@ -532,6 +536,8 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
 
             # ---- 温度：向目标熵 -act_dim 靠近 ----
             alpha_loss = -(self.calculate_net.log_alpha * (log_prob + target_entropy).detach()).mean()
+            if not bool(torch.isfinite(alpha_loss).all()):
+                raise FloatingPointError("SAC alpha_loss is non-finite")
             alpha_loss.backward()
             alpha_loss_value += float(alpha_loss.item())
 
@@ -544,6 +550,7 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
             if param.grad is not None else None
             for param in trainable_parameters(self.calculate_net)
         ]
+        validate_finite_gradients(grads, "sac")
 
         # 指标交给 trainer 收集（随梯度批次传给主进程 → TensorBoard + 进度行）。
         model_dict['trainer_metrics'] = {

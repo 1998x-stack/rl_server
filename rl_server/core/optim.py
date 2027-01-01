@@ -171,3 +171,15 @@ def apply_update_atomic(model: torch.nn.Module, version: int, grads_buffer) -> N
     except Exception:
         restore_training_state(model, snapshot)
         raise
+
+
+def validate_finite_gradients(grads, context: str = "gradients") -> None:
+    """Fail closed when a gradient is missing or contains NaN/Inf."""
+    if grads is None:
+        raise FloatingPointError(f"{context}: gradient list is None")
+    for index, grad in enumerate(grads):
+        if grad is None:
+            raise FloatingPointError(f"{context}: gradient[{index}] is None")
+        array = np.asarray(grad)
+        if not np.isfinite(array).all():
+            raise FloatingPointError(f"{context}: gradient[{index}] is non-finite")

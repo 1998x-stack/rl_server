@@ -15,7 +15,7 @@ from torch.nn import functional as F
 from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
+from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters, validate_finite_gradients
 from rl_server.core.buffers import Experience, ExperienceBuffer
 from rl_server.core.ppo_utils import parse_transition_samples
 
@@ -405,11 +405,15 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
                 next_q = torch.min(next_q1, next_q2)
                 target_q = (t_rewards.unsqueeze(1)
                             + gamma * (1.0 - t_terminated.unsqueeze(1).float()) * next_q)
+                if not bool(torch.isfinite(target_q).all()):
+                    raise FloatingPointError("TD3 target_q is non-finite")
 
             q_input = torch.cat((t_states, t_actions), -1)
             q1 = self.calculate_net.q1_value(q_input)
             q2 = self.calculate_net.q2_value(q_input)
             q_loss = (F.mse_loss(q1, target_q) + F.mse_loss(q2, target_q)) / self.repeat_time
+            if not bool(torch.isfinite(q_loss).all()):
+                raise FloatingPointError("TD3 q_loss is non-finite")
             q_loss.backward()
 
             critic_params = (list(self.calculate_net.q1_value.parameters())
@@ -419,6 +423,8 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
             pi = self.calculate_net.mu(t_states)
             actor_q = self.calculate_net.q1_value(torch.cat((t_states, pi), -1))
             actor_loss = -actor_q.mean() / self.repeat_time
+            if not bool(torch.isfinite(actor_loss).all()):
+                raise FloatingPointError("TD3 actor_loss is non-finite")
             actor_loss.backward()
             for param in critic_params:
                 param.requires_grad_(True)
@@ -433,6 +439,7 @@ class MujocoNormalQCalculate(AlgoBaseCalculate):
             if param.grad is not None else None
             for param in trainable_parameters(self.calculate_net)
         ]
+        validate_finite_gradients(grads, "td3")
         model_dict['trainer_metrics'] = {
             'q_loss': q_loss_value,
             'actor_loss': actor_loss_value,

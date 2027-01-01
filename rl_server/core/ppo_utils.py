@@ -223,3 +223,12 @@ def parse_sac_transition_samples(samples: Any) -> dict:
         "has_next": has_next,
         "behavior_versions": behavior_versions,
     }
+
+
+def safe_log_ratio(current_log_prob: torch.Tensor, old_log_prob: torch.Tensor,
+                   *, min_log: float = -100.0, max_log: float = 20.0) -> torch.Tensor:
+    """Stable exp(new - old) that fails closed on non-finite log-probs."""
+    diff = current_log_prob - old_log_prob
+    if not bool(torch.isfinite(diff).all()):
+        raise FloatingPointError("non-finite log-probability difference in PPO ratio")
+    return torch.exp(diff.clamp(min=min_log, max=max_log))

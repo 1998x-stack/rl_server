@@ -269,6 +269,8 @@ class AtariDQNCalculate(AlgoBaseCalculate):
 
             # Huber（smooth L1）比 MSE 对离群 TD 误差更稳，也是 Atari DQN 的常规选择。
             loss = F.smooth_l1_loss(q_values, expected_q_values) / self.num_repeat
+            if not bool(torch.isfinite(loss).all()):
+                raise FloatingPointError("Atari DQN loss is non-finite")
             loss.backward()
 
         grad_norm_preclip = self._clip_gradients()
@@ -281,6 +283,7 @@ class AtariDQNCalculate(AlgoBaseCalculate):
             if param.grad is not None else None
             for param in trainable_parameters(self.calculate_net)
         ]
+        validate_finite_gradients(grads, "dqn_atari")
         self.update_version += 1
         model_dict['trainer_metrics'] = {
             'q_loss': float(loss.item()),

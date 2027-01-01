@@ -11,8 +11,8 @@ from torch.distributions.beta import Beta
 from types import SimpleNamespace
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters
-from rl_server.core.ppo_utils import compute_gae_tensors, parse_transition_samples
+from rl_server.core.optim import assign_gradients, get_cached_adam, trainable_parameters, validate_finite_gradients
+from rl_server.core.ppo_utils import compute_gae_tensors, parse_transition_samples, safe_log_ratio
 from rl_server.core.noisy import NoisyLinear, GradCoef
 
 TRAIN_ENVS = {
@@ -386,11 +386,11 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
             t_advantages = advantages.unsqueeze(-1).expand_as(t_new_log_probs)
             t_returns = returns.unsqueeze(-1)
 
-        # discrete ratio
-        ratio1 = torch.exp(t_new_log_probs - old_log_probs)
+        # discrete ratio (clamped/fail-closed on non-finite log-probs)
+        ratio1 = safe_log_ratio(t_new_log_probs, old_log_probs)
 
         # standard joint-action ratio exp(sum logp_new - sum logp_old)
-        joint_ratio = torch.exp(t_new_log_probs.sum(1) - old_log_probs.sum(1))
+        joint_ratio = safe_log_ratio(t_new_log_probs.sum(1), old_log_probs.sum(1))
         ratio2 = joint_ratio.reshape(-1, 1).expand_as(ratio1)
 
         # legacy mixed ablation (non-default)
@@ -416,6 +416,8 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
         e_loss = -torch.mean(t_entropys) * ent_coef
 
         loss = pg_loss + v_loss + e_loss
+        if not torch.isfinite(loss):
+            raise FloatingPointError("PPO Beta loss is non-finite")
 
         self.calculate_net.zero_grad()
 
@@ -426,6 +428,7 @@ class MujocoBetaCalculate(AlgoBaseCalculate):
             if param.grad is not None else None
             for param in trainable_parameters(self.calculate_net)
         ]
+        validate_finite_gradients(grads, "ppo_beta")
 
         total_norm = 0.0
         for param in self.calculate_net.parameters():

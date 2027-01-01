@@ -15,8 +15,13 @@ def _make_calc(module, with_value_from_state=False):
     net = net_cls()
     calc = calc_cls(net)
     if with_value_from_state:
-        # Hand-controlled value function V(s) = s[0] for exact golden math.
-        calc.calculate_net.value.forward = lambda x: x[:, :1]
+        # Hand-controlled value function V(s) = s[0] for exact golden math,
+        # while keeping a zero-valued autograd connection to all value params.
+        value_module = calc.calculate_net.value
+        def value_forward(x, _module=value_module):
+            base = sum(p.sum() for p in _module.parameters()) * 0.0
+            return x[:, :1] + base
+        value_module.forward = value_forward
     return net, calc
 
 
@@ -61,9 +66,10 @@ def test_joint_ratio_is_the_default_ppo_objective(module):
     new_lp[:, 1] = np.log(0.25)
     joint_ratio = float(np.exp(np.log(2.0) + np.log(0.25)))  # 0.5
 
-    values = torch.zeros(3, 1)
-    entropy = torch.zeros(3, act)
-    log_probs_t = torch.tensor(new_lp, requires_grad=True)
+    base = sum(p.sum() for p in calc.calculate_net.parameters()) * 0.0
+    values = torch.zeros(3, 1) + base
+    entropy = torch.zeros(3, act) + base
+    log_probs_t = torch.tensor(new_lp, requires_grad=True) + base
     calc.calculate_net.get_calculate_data = lambda s, a: (values, log_probs_t, entropy)
     captured = []
     original_pg = calc.get_pg_loss

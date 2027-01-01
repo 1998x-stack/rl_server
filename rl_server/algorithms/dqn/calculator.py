@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from rl_server.core.optim import trainable_parameters
+from rl_server.core.optim import trainable_parameters, validate_finite_gradients
 from rl_server.core.base import AlgoBaseCalculate
 from rl_server.core.buffers import Experience, ExperienceBuffer
 from rl_server.core.ppo_utils import parse_dqn_samples
@@ -82,6 +82,8 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
                 expected_q_values = rewards_v + self.gamma * target_next_q_values
 
             loss = F.mse_loss(q_values, expected_q_values) / self.num_repeat
+            if not bool(torch.isfinite(loss).all()):
+                raise FloatingPointError("DQN loss is non-finite")
             loss.backward()
 
         grads = [
@@ -89,6 +91,7 @@ class DQNGymClassicCalculate(AlgoBaseCalculate):
             if param.grad is not None else None
             for param in trainable_parameters(self.calculate_net)
         ]
+        validate_finite_gradients(grads, "dqn")
         self.update_version = self.update_version + 1
 
         # 算法侧指标：没有 loss 的日志无法判断"在学"还是"空转"。

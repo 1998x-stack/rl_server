@@ -138,7 +138,7 @@ def test_dqn_calculator_uses_explicit_next_obs_and_termination_only_for_bootstra
     share = DQNGymClassicNet()
     calc = DQNGymClassicCalculate(share)
     calc.num_repeat = 1
-    base = next(calc.calculate_net.parameters()).sum() * 0.0
+    base = sum(p.sum() for p in calc.calculate_net.parameters()) * 0.0
     calc.calculate_net.get_q_values = lambda states: states[:, :1].expand(-1, 2) + base
     calc.target_net.get_q_values = lambda states: states[:, :1].expand(-1, 2)
     samples = []

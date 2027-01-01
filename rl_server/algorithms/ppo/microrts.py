@@ -13,7 +13,7 @@ from gym_microrts import microrts_ai
 from gym_microrts.envs.vec_env import MicroRTSVecEnv
 
 from rl_server.core.base import AlgoBaseNet, AlgoBaseAgent, AlgoBaseCalculate, layer_init
-from rl_server.core.optim import assign_gradients, trainable_parameters
+from rl_server.core.optim import assign_gradients, trainable_parameters, validate_finite_gradients
 from rl_server.core.ppo_utils import compute_gae_tensors
 
 # Training parameters
@@ -458,6 +458,8 @@ class MicroRTSCalculate(AlgoBaseCalculate):
         entropy_loss = -entropy.mean()
         v_loss = ((new_values.reshape(-1) - b_returns) ** 2).mean()
         loss = pg_loss + ent_coef * entropy_loss + v_loss * vf_coef
+        if not bool(torch.isfinite(loss).all()):
+            raise FloatingPointError("MicroRTS loss is non-finite")
         self.calculate_net.zero_grad()
         loss.backward()
 
@@ -466,6 +468,7 @@ class MicroRTSCalculate(AlgoBaseCalculate):
             if param.grad is not None else None
             for param in trainable_parameters(self.calculate_net)
         ]
+        validate_finite_gradients(grads, "microrts")
         total_norm = 0.0
         for param in trainable_parameters(self.calculate_net):
             if param.grad is not None:

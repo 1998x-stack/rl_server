@@ -199,3 +199,14 @@ passed on the fix.)
 - Regression test: `tests/unit/test_golden_microrts_gae.py`, existing masked categorical/config tests.
 - Applicability: MicroRTS PPO and multi-lane masked policies; any legacy sample batch compatibility.
 - Reusable principle: keep all-transition GAE in one shared helper so each algorithm cannot reintroduce the trailing-zero bug; assert metrics exist because missing metrics hide training failure.
+
+### GOTCHA-017 — Clamp/fail closed on extreme ratios and validate every emitted gradient
+- ID / SHA / Issues: GOTCHA-017 / baseline `7df9e83` / R2-039
+- Invariant: a calculator either returns all-finite gradients covering every trainable parameter or raises `FloatingPointError`; PPO ratio exponent is clamped only after non-finite log-prob differences are rejected; NaN/Inf losses/gradients never leave the worker.
+- Reproduction: `tests/unit/test_golden_numerics.py` failed 5 cases baseline: old log-prob `-100` produced `inf` ratio/grads; NaN log-probs/targets produced non-finite grads without raising; no `validate_finite_gradients` helper existed.
+- Root cause: raw `torch.exp(new-old)` on unbounded differences; no finite checks on loss/target/gradient before returning; mocked tests previously allowed `None` grads to pass silently.
+- Rejected hypotheses: downstream gradient contract would catch it (it catches at aggregation, but worker already wasted work and emitted non-finite arrays/metrics; fail closed earlier is required); clamping non-finite log-probs (would hide corruption—must raise).
+- Fix: `safe_log_ratio` rejects non-finite differences then clamps exponent to `[-100, 20]`; all calculators (PPO Normal/Beta, MicroRTS, SAC, TD3, DQN classic/Atari) check loss/target finiteness and call `validate_finite_gradients` (None or NaN/Inf -> `FloatingPointError`); golden mocks updated to connect zero-value base to all params so contract stays strict.
+- Regression test: `tests/unit/test_golden_numerics.py` plus all algorithm goldens/smoke tests.
+- Applicability: every gradient-producing calculator and worker boundary.
+- Reusable principle: numerical guards must distinguish "corrupt non-finite" (fail closed) from "extreme but finite" (stable clamp). Validate output completeness finiteness at the producer so contracts never rely solely on consumer rejection.
